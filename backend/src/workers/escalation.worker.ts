@@ -4,8 +4,11 @@ import { createRedisConnection } from '../config/redis';
 import { prisma } from '../config/prisma';
 import { logger } from '../config/logger';
 import { register } from '../config/metrics';
+import { assertProductionEnv } from '../config/validateEnv';
 import type { EscalationJobData } from '../queues/escalation.queue';
 import { processEscalationJob } from './escalation.processor';
+
+assertProductionEnv(process.env, { jwt: false });
 
 /**
  * Escalation worker — an INDEPENDENT process (npm run worker / worker:dev).

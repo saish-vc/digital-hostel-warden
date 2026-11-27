@@ -1,7 +1,7 @@
 # HostelGuard — Handoff V3 (Post-Fix)
 
 > [!IMPORTANT]
-> **MASTER TASK LIST & ROADMAP:** See **[`PROJECT_ROADMAP.md`](file:///c:/Users/saish/OneDrive/Documents/Default%20Project/PROJECT_ROADMAP.md)** for the prioritized task breakdown of what has been built and what remains to be built for commercial production.
+> **MASTER TASK LIST & ROADMAP:** See **[`PROJECT_ROADMAP.md`](PROJECT_ROADMAP.md)** for the prioritized task breakdown of what has been built and what remains to be built for commercial production.
 
 > **Purpose:** continue the build without losing context. This supersedes the
 > pre-fix handoff. Every claim below was measured on this machine; the drill

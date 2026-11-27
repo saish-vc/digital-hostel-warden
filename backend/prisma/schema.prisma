@@ -1,5 +1,8 @@
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  // `native` keeps local dev/tests working; the musl target is required by
+  // node:*-alpine images (OpenSSL 3). Both engines are embedded at build time.
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
 datasource db {

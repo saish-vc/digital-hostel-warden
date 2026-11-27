@@ -3,7 +3,10 @@ import { Worker, Queue } from 'bullmq';
 import { createRedisConnection } from '../config/redis';
 import { logger } from '../config/logger';
 import { register } from '../config/metrics';
+import { assertProductionEnv } from '../config/validateEnv';
 import { markOverdueLeaves } from './leave-overdue.processor';
+
+assertProductionEnv(process.env, { jwt: false, sms: false });
 
 /**
  * Leave-overdue worker — scans for DEPARTED leaves whose expectedReturn

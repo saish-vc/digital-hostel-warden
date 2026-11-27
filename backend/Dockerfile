@@ -1,61 +1,93 @@
 # =============================================================================
 # HostelGuard API — Multi-stage production Dockerfile
 # =============================================================================
-# Build:  docker build -t hostelguard-api .
-# Run:    docker run --env-file .env -p 3001:3001 hostelguard-api
+# Targets:
+#   production (default) — runtime image for api + escalation-worker +
+#                          leave-worker. Dev dependencies are pruned.
+#   migrate              — prisma CLI image used by the Container Apps Job
+#                          (`npx prisma migrate deploy`). Kept separate so the
+#                          runtime image does not carry the CLI.
 #
-# The same image serves both API and Worker; override CMD for the worker:
-#   docker run --env-file .env hostelguard-api node dist/workers/escalation.worker.js
+# Build:  docker build -t hostelguard-api .
+#         docker build --target migrate -t hostelguard-migrate .
+# Run:    docker run --env-file .env -p 3001:3001 hostelguard-api
+# Worker: docker run --env-file .env hostelguard-api \
+#           node dist/workers/escalation.worker.js
 # =============================================================================
 
-# ---------------------------------------------------------------------------
-# Stage 1: Build
-# ---------------------------------------------------------------------------
-FROM node:20-alpine AS builder
+# Pin the runtime: alpine + Node 22 matches CI (node 22) and the lockfile.
+ARG NODE_VERSION=22.11.0
+FROM node:${NODE_VERSION}-alpine3.20 AS base
+
+# Prisma's musl engine links against OpenSSL 3; Alpine does not ship it.
+RUN apk add --no-cache openssl
 
 WORKDIR /app
 
-# Install dependencies first (layer cache: only re-runs when lock changes)
+# ---------------------------------------------------------------------------
+# Dependencies (layer cache: only re-runs when the lockfile changes)
+# ---------------------------------------------------------------------------
+FROM base AS deps
+
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
-# Prisma generate needs the schema
+# ---------------------------------------------------------------------------
+# Build: generate the client (native + musl engines) and compile TypeScript
+# ---------------------------------------------------------------------------
+FROM deps AS build
+
 COPY prisma ./prisma
 RUN npx prisma generate
 
-# Copy source and build
 COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-# Prune dev dependencies for a leaner production image
-RUN npm prune --production
+# ---------------------------------------------------------------------------
+# Migrations: full node_modules (prisma CLI is a devDependency) + schema.
+# This is a SEPARATE target so the runtime image stays pruned.
+# ---------------------------------------------------------------------------
+FROM build AS migrate
+
+ENV NODE_ENV=production
+CMD ["npx", "prisma", "migrate", "deploy"]
 
 # ---------------------------------------------------------------------------
-# Stage 2: Production
+# Prune devDependencies for the runtime image, then PROVE the generated
+# Prisma client survived. `npm prune` can drop generated engine artifacts; a
+# silent failure here is an image that crashes on its first query.
 # ---------------------------------------------------------------------------
-FROM node:20-alpine AS production
+FROM build AS pruned
+
+RUN npm prune --production \
+ && node -e "require('@prisma/client'); console.log('prisma client loads after prune')"
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+FROM base AS production
+
+ENV NODE_ENV=production
 
 # Security: run as non-root
 RUN addgroup -g 1001 -S hostelguard && \
     adduser  -u 1001 -S hostelguard -G hostelguard
 
-WORKDIR /app
-
-# Copy only what's needed to run
-COPY --from=builder --chown=hostelguard:hostelguard /app/dist          ./dist
-COPY --from=builder --chown=hostelguard:hostelguard /app/node_modules  ./node_modules
-COPY --from=builder --chown=hostelguard:hostelguard /app/prisma        ./prisma
-COPY --from=builder --chown=hostelguard:hostelguard /app/package.json  ./package.json
+COPY --from=pruned --chown=hostelguard:hostelguard /app/dist          ./dist
+COPY --from=pruned --chown=hostelguard:hostelguard /app/node_modules  ./node_modules
+COPY --from=pruned --chown=hostelguard:hostelguard /app/prisma        ./prisma
+COPY --from=pruned --chown=hostelguard:hostelguard /app/package.json  ./package.json
 
 USER hostelguard
 
-# Default API port (overridden by PORT env or NODE_APP_INSTANCE)
+# Default API port (overridden by PORT env)
 EXPOSE 3001
 
-# Health check — the /health endpoint is unauthenticated
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:${PORT:-3001}/health || exit 1
+# Default CMD is the API, so the health check is valid for the image's default
+# process. Container Apps uses its own probes (workers expose /metrics on
+# 4001/4002 and get a tcpSocket probe; they never serve /health).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-3001}/health" || exit 1
 
-# Default: run the API server. Override CMD for worker.
 CMD ["node", "dist/index.js"]

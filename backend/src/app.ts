@@ -36,6 +36,29 @@ export interface AppBundle {
 }
 
 /**
+ * Number of trusted proxies in front of Express (nginx locally, Container Apps
+ * ingress in Azure). express-rate-limit v8 rejects `true`, and trusting every
+ * hop lets a client spoof X-Forwarded-For, so this is always an explicit
+ * integer. The correct Azure value is measured, not guessed — see
+ * docs/AZURE_DEPLOYMENT.md ("TRUST_PROXY_HOPS").
+ */
+export function resolveTrustProxyHops(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.TRUST_PROXY_HOPS;
+  if (raw === undefined || raw.trim() === '') {
+    return 1;
+  }
+  const hops = Number(raw);
+  if (!Number.isInteger(hops) || hops < 0) {
+    throw new Error(
+      `TRUST_PROXY_HOPS must be a non-negative integer, got "${raw}"`,
+    );
+  }
+  return hops;
+}
+
+/**
  * Assembles the HTTP + Socket.IO application WITHOUT listening.
  *
  * `src/index.ts` attaches the Redis adapter + queue-metric loop and then
@@ -72,10 +95,10 @@ export function createApp(): AppBundle {
     .map((origin) => origin?.trim())
     .filter((origin): origin is string => Boolean(origin));
 
-  // nginx terminates TLS and proxies on the same host — trust its
-  // X-Forwarded-For/Proto. express-rate-limit v8 validates this setting
-  // (rejects `true`, allows numeric hops).
-  app.set('trust proxy', 1);
+  // The TLS-terminating proxy (nginx on the VM, Container Apps ingress in
+  // Azure) appends X-Forwarded-For/Proto. Trust exactly that many hops;
+  // express-rate-limit v8 validates the setting (rejects `true`).
+  app.set('trust proxy', resolveTrustProxyHops());
 
   // -- 1. Request id --------------------------------------------------------
   app.use(requestId());

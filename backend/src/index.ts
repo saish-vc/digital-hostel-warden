@@ -10,8 +10,11 @@ import {
 } from './config/metrics';
 import { prisma } from './config/prisma';
 import { createAdapterConnection } from './config/redis';
+import { assertProductionEnv } from './config/validateEnv';
 import { closeRateLimiter } from './middleware/rateLimiters';
 import { escalationQueue } from './queues/escalation.queue';
+
+assertProductionEnv();
 
 const PORT = resolvePort();
 // Every interface, not loopback: the tunnel, LAN phones and nginx must reach it.

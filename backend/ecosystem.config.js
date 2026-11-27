@@ -26,6 +26,10 @@ module.exports = {
       // fight over the same socket.
       env: {
         NODE_ENV: 'production',
+        // Local demo only: production semantics with the repository's demo
+        // credentials. The Dockerfile / Azure revision never sets this, so
+        // src/config/validateEnv.ts still blocks placeholder secrets there.
+        ALLOW_DEMO_SECRETS: '1',
       },
       max_memory_restart: '300M',
       kill_timeout: 5000,
@@ -45,6 +49,10 @@ module.exports = {
       exec_mode: 'fork',
       env: {
         NODE_ENV: 'production',
+        // Local demo only: production semantics with the repository's demo
+        // credentials. The Dockerfile / Azure revision never sets this, so
+        // src/config/validateEnv.ts still blocks placeholder secrets there.
+        ALLOW_DEMO_SECRETS: '1',
       },
       max_memory_restart: '300M',
       kill_timeout: 10000,
@@ -67,6 +75,10 @@ module.exports = {
       exec_mode: 'fork',
       env: {
         NODE_ENV: 'production',
+        // Local demo only: production semantics with the repository's demo
+        // credentials. The Dockerfile / Azure revision never sets this, so
+        // src/config/validateEnv.ts still blocks placeholder secrets there.
+        ALLOW_DEMO_SECRETS: '1',
       },
       max_memory_restart: '200M',
       kill_timeout: 10000,
