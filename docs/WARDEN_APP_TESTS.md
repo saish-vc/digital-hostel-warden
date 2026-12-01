@@ -83,3 +83,31 @@ token); everything that can be verified without one is PASS.
 4. Run row 24 for a full shift, including backgrounding and a reboot.
 5. Only then run rows 23 and 28 on each OEM model, and only then plan the
    production Firebase project (`docs/WARDEN_APP_RUNBOOK.md` §3–§4).
+
+## 4. Post-fix regression — Resolve dialog (2026-12-01)
+
+**Reported:** red Flutter error screen after submitting the Resolve note.
+
+**Captured exception:** `A TextEditingController was used after being disposed`,
+thrown while rebuilding the dialog's `TextField` during the route's reverse
+transition (`alert_detail_screen.dart`, Resolve note field).
+
+**Root cause and fix:** `_askForNote` created the controller beside
+`showDialog` and disposed it as soon as the future completed. That future
+completes on pop, while the dialog route is still animating out and its
+`TextField` still listens to the controller. The note dialog is now a
+`StatefulWidget` that owns the controller and disposes it in `State.dispose`
+(commit `0b0a426`).
+
+**Evidence:**
+
+| Check | Result |
+|---|---|
+| Regression widget test (`test/alert_detail_resolve_test.dart`) | reproduced the disposal exception before the fix; **PASS** after it, with no framework exception, the note reaching the controller, and the row becoming `RESOLVED` |
+| `flutter analyze` | **PASS** — `No issues found!` |
+| `flutter test` | **PASS 17/17** (16 previous + 1 regression) |
+| `flutter build apk --debug` | **PASS** |
+| Live API contract through nginx `:8080` | created `PENDING` alert → `ACKNOWLEDGED` → `RESOLVED`; 3–500 note persisted and `resolvedAt` set |
+
+Drill row 17 still needs a physical device; this fix is covered at the widget
+and API level, not on hardware.
