@@ -84,67 +84,11 @@ class _AlertDetailViewState extends State<AlertDetailView> {
     );
   }
 
-  Future<String?> _askForNote() async {
-    final controller = TextEditingController();
-    final result = await showDialog<String>(
+  Future<String?> _askForNote() {
+    return showDialog<String>(
       context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final text = controller.text.trim();
-            final valid = text.length >= 3 && text.length <= 500;
-            return AlertDialog(
-              title: const Text('Resolve alert'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Record what was done. The student and the history log see this note.',
-                    style: TextStyle(color: AppColors.muted, fontSize: 13),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: controller,
-                    autofocus: true,
-                    maxLength: 500,
-                    maxLines: 3,
-                    minLines: 2,
-                    onChanged: (_) => setDialogState(() {}),
-                    decoration: const InputDecoration(
-                      hintText: 'e.g. Sent to campus clinic, warden on site',
-                    ),
-                  ),
-                  Text(
-                    valid
-                        ? '${text.length}/500'
-                        : 'Enter at least 3 characters (3–500).',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: valid ? AppColors.faint : AppColors.acknowledged,
-                    ),
-                  ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  child: const Text('Cancel'),
-                ),
-                FilledButton(
-                  onPressed: valid
-                      ? () => Navigator.of(dialogContext).pop(text)
-                      : null,
-                  child: const Text('Resolve'),
-                ),
-              ],
-            );
-          },
-        );
-      },
+      builder: (_) => const _ResolveNoteDialog(),
     );
-    controller.dispose();
-    return result;
   }
 
   Future<void> _call(String digits) async {
@@ -410,6 +354,79 @@ class _AlertDetailViewState extends State<AlertDetailView> {
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Owns the note controller for exactly as long as the dialog route exists.
+///
+/// Disposing it as soon as `showDialog` completes is wrong: the future resolves
+/// when the route is popped, while the dialog subtree is still animating out and
+/// its `TextField` still listens to the controller. That produced the red
+/// "A TextEditingController was used after being disposed" screen on submit.
+class _ResolveNoteDialog extends StatefulWidget {
+  const _ResolveNoteDialog();
+
+  @override
+  State<_ResolveNoteDialog> createState() => _ResolveNoteDialogState();
+}
+
+class _ResolveNoteDialogState extends State<_ResolveNoteDialog> {
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = _controller.text.trim();
+    final valid = text.length >= 3 && text.length <= 500;
+    return AlertDialog(
+      title: const Text('Resolve alert'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Record what was done. The student and the history log see this note.',
+            style: TextStyle(color: AppColors.muted, fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            maxLength: 500,
+            maxLines: 3,
+            minLines: 2,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              hintText: 'e.g. Sent to campus clinic, warden on site',
+            ),
+          ),
+          Text(
+            valid
+                ? '${text.length}/500'
+                : 'Enter at least 3 characters (3–500).',
+            style: TextStyle(
+              fontSize: 11,
+              color: valid ? AppColors.faint : AppColors.acknowledged,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: valid ? () => Navigator.of(context).pop(text) : null,
+          child: const Text('Resolve'),
         ),
       ],
     );
