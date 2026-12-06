@@ -1,0 +1,352 @@
+name: Deploy to Azure
+
+# Manual, environment-protected deployment. The workflow uses GitHub OIDC
+# (no long-lived Azure credentials) and is split into two Bicep phases:
+#   1. core platform (ACR, database, cache, storage, Key Vault, identity)
+#   2. images are built/pushed, then Container Apps + migration job are deployed
+#
+# Prerequisites (see docs/AZURE_DEPLOYMENT.md):
+#   * infra/core.bicep + infra/apps.bicep validated with `bicep build`
+#   * Azure app registration federated to this repository's `production`
+#     environment, with Contributor + User Access Administrator + Key Vault
+#     Secrets Officer on the target resource group
+#   * repository/environment secrets listed in the docs
+
+on:
+  workflow_dispatch:
+    inputs:
+      resource_group:
+        description: Target Azure resource group
+        required: true
+        default: rg-hostelguard-prod
+      location:
+        description: Azure region
+        required: true
+        default: centralindia
+      image_tag:
+        description: Image tag (blank = commit SHA)
+        required: false
+        default: ''
+      escalation_delay_ms:
+        description: SMS escalation delay in milliseconds
+        required: false
+        default: '60000'
+      build_apks:
+        description: Build and publish demo APKs
+        type: boolean
+        default: true
+      extra_cors_origins:
+        description: Extra CORS origins, comma separated (custom domains)
+        required: false
+        default: ''
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-azure-${{ inputs.resource_group }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Provision and deploy
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 75
+    env:
+      RESOURCE_GROUP: ${{ inputs.resource_group }}
+      LOCATION: ${{ inputs.location }}
+      IMAGE_TAG: ${{ inputs.image_tag != '' && inputs.image_tag || github.sha }}
+      ESCALATION_DELAY_MS: ${{ inputs.escalation_delay_ms }}
+      EXTRA_CORS_ORIGINS: ${{ inputs.extra_cors_origins }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Ensure resource group
+        run: |
+          az group create \
+            --name "$RESOURCE_GROUP" \
+            --location "$LOCATION" \
+            --only-show-errors >/dev/null
+
+      # -----------------------------------------------------------------------
+      # Phase 1 — core platform
+      # -----------------------------------------------------------------------
+      - name: Deploy core platform
+        id: core
+        env:
+          POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_FROM_NUMBER: ${{ secrets.TWILIO_FROM_NUMBER }}
+          WARDEN_ONCALL_PHONE: ${{ secrets.WARDEN_ONCALL_PHONE }}
+          FIREBASE_SERVICE_ACCOUNT_B64: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_B64 }}
+        run: |
+          set -euo pipefail
+          params=(
+            "location=$LOCATION"
+            "environment=prod"
+            "postgresAdminPassword=$POSTGRES_ADMIN_PASSWORD"
+            "jwtSecret=$JWT_SECRET"
+            "metricsToken=$METRICS_TOKEN"
+            "twilioAccountSid=$TWILIO_ACCOUNT_SID"
+            "twilioAuthToken=$TWILIO_AUTH_TOKEN"
+            "twilioFromNumber=$TWILIO_FROM_NUMBER"
+            "wardenOncallPhone=$WARDEN_ONCALL_PHONE"
+          )
+          if [[ -n "${FIREBASE_SERVICE_ACCOUNT_B64:-}" ]]; then
+            params+=("firebaseServiceAccountB64=$FIREBASE_SERVICE_ACCOUNT_B64")
+          fi
+
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "core-${GITHUB_RUN_ID}" \
+            --template-file infra/core.bicep \
+            --parameters "${params[@]}" \
+            --query properties.outputs \
+            -o json > core-outputs.json
+
+          jq -r '.acrName.value'          core-outputs.json > acr-name.txt
+          jq -r '.acrLoginServer.value'   core-outputs.json > acr-login.txt
+          jq -r '.storageAccountName.value' core-outputs.json > storage-name.txt
+          jq -r '.staticWebsiteUrl.value' core-outputs.json > static-url.txt
+          jq -r '.keyVaultUri.value'      core-outputs.json > kv-uri.txt
+          jq -r '.managedIdentityId.value' core-outputs.json > identity-id.txt
+          jq -r '.containerAppsEnvironmentId.value' core-outputs.json > env-id.txt
+          jq -r '.containerAppsDefaultDomain.value' core-outputs.json > env-domain.txt
+          jq -r '.keyVaultName.value'     core-outputs.json > kv-name.txt
+
+          {
+            echo "ACR_NAME=$(cat acr-name.txt)"
+            echo "ACR_LOGIN_SERVER=$(cat acr-login.txt)"
+            echo "STORAGE_ACCOUNT_NAME=$(cat storage-name.txt)"
+            echo "STATIC_URL=$(cat static-url.txt)"
+            echo "KEY_VAULT_URI=$(cat kv-uri.txt)"
+            echo "MANAGED_IDENTITY_ID=$(cat identity-id.txt)"
+            echo "CONTAINER_ENV_ID=$(cat env-id.txt)"
+            echo "CONTAINER_ENV_DOMAIN=$(cat env-domain.txt)"
+            echo "KEY_VAULT_NAME=$(cat kv-name.txt)"
+          } >> "$GITHUB_ENV"
+
+      # -----------------------------------------------------------------------
+      # Build and push images with ACR Tasks (no Docker daemon required)
+      # -----------------------------------------------------------------------
+      - name: Build API image
+        run: |
+          az acr build \
+            --registry "$ACR_NAME" \
+            --image "hostelguard-api:${IMAGE_TAG}" \
+            --file backend/Dockerfile \
+            --target production \
+            backend
+
+      - name: Build migration image
+        run: |
+          az acr build \
+            --registry "$ACR_NAME" \
+            --image "hostelguard-migrate:${IMAGE_TAG}" \
+            --file backend/Dockerfile \
+            --target migrate \
+            backend
+
+      # Role assignments are eventually consistent. Give ACR pull + Key Vault
+      # secret access a moment before the first revision is created.
+      - name: Wait for RBAC propagation
+        run: sleep 30
+
+      # -----------------------------------------------------------------------
+      # Phase 2 — Container Apps + migration job
+      # -----------------------------------------------------------------------
+      - name: Deploy container apps
+        id: apps
+        env:
+          FIREBASE_ENABLED: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_B64 != '' }}
+        run: |
+          set -euo pipefail
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "apps-${GITHUB_RUN_ID}" \
+            --template-file infra/apps.bicep \
+            --parameters \
+              "imageTag=${IMAGE_TAG}" \
+              "acrLoginServer=${ACR_LOGIN_SERVER}" \
+              "containerAppsEnvironmentId=${CONTAINER_ENV_ID}" \
+              "containerAppsDefaultDomain=${CONTAINER_ENV_DOMAIN}" \
+              "keyVaultUri=${KEY_VAULT_URI}" \
+              "managedIdentityId=${MANAGED_IDENTITY_ID}" \
+              "staticWebsiteUrl=${STATIC_URL}" \
+              "firebaseEnabled=${FIREBASE_ENABLED}" \
+              "extraCorsOrigins=${EXTRA_CORS_ORIGINS}" \
+              "escalationDelayMs=${ESCALATION_DELAY_MS}" \
+            --query properties.outputs \
+            -o json > apps-outputs.json
+
+          echo "API_BASE_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
+          echo "MIGRATION_JOB_NAME=$(jq -r '.migrationJobName.value' apps-outputs.json)" >> "$GITHUB_ENV"
+          echo "VITE_API_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
+
+      - name: Run database migrations
+        run: |
+          set -euo pipefail
+          execution_name=$(az containerapp job start \
+            --name "$MIGRATION_JOB_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query name -o tsv)
+
+          echo "migration execution: $execution_name"
+          for attempt in $(seq 1 90); do
+            status=$(az containerapp job execution show \
+              --name "$MIGRATION_JOB_NAME" \
+              --resource-group "$RESOURCE_GROUP" \
+              --job-execution-name "$execution_name" \
+              --query properties.status -o tsv 2>/dev/null || true)
+            echo "migration status [$attempt]: ${status:-pending}"
+            case "$status" in
+              Succeeded)
+                exit 0
+                ;;
+              Failed|Canceled)
+                echo "::error::Migration job $status"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+
+          echo "::error::Migration job timed out"
+          exit 1
+
+      # -----------------------------------------------------------------------
+      # Frontends
+      # -----------------------------------------------------------------------
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+
+      - name: Build warden dashboard
+        working-directory: warden-dashboard
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+        run: |
+          set -euo pipefail
+          npm ci
+          # Vite reads .env files, not arbitrary shell variables. Write a
+          # throwaway production file; the runner is ephemeral and the file is
+          # gitignored.
+          {
+            echo "VITE_API_URL=${VITE_API_URL}"
+            echo "VITE_FIREBASE_API_KEY=${VITE_FIREBASE_API_KEY:-}"
+            echo "VITE_FIREBASE_AUTH_DOMAIN=${VITE_FIREBASE_AUTH_DOMAIN:-}"
+            echo "VITE_FIREBASE_PROJECT_ID=${VITE_FIREBASE_PROJECT_ID:-}"
+            echo "VITE_FIREBASE_STORAGE_BUCKET=${VITE_FIREBASE_STORAGE_BUCKET:-}"
+            echo "VITE_FIREBASE_MESSAGING_SENDER_ID=${VITE_FIREBASE_MESSAGING_SENDER_ID:-}"
+            echo "VITE_FIREBASE_APP_ID=${VITE_FIREBASE_APP_ID:-}"
+            echo "VITE_FIREBASE_VAPID_KEY=${VITE_FIREBASE_VAPID_KEY:-}"
+          } > .env.production.local
+          npm run build
+          rm -f .env.production.local
+
+      - name: Build student web
+        working-directory: student_app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build web \
+            --release \
+            --base-href /student/ \
+            --dart-define=API_BASE_URL="${VITE_API_URL}"
+
+      - name: Build demo APKs
+        if: ${{ inputs.build_apks }}
+        run: |
+          set -euo pipefail
+          (
+            cd warden_app
+            flutter pub get
+            flutter build apk --release --dart-define=API_BASE_URL="${VITE_API_URL}"
+          )
+          (
+            cd student_app
+            flutter pub get
+            flutter build apk --release --dart-define=API_BASE_URL="${VITE_API_URL}"
+          )
+          cp warden_app/build/app/outputs/flutter-apk/app-release.apk \
+             downloads/Warden-HostelGuard.apk
+          cp student_app/build/app/outputs/flutter-apk/app-release.apk \
+             downloads/Student-HostelGuard.apk
+
+      # -----------------------------------------------------------------------
+      # Publish static assets
+      # -----------------------------------------------------------------------
+      - name: Publish dashboard
+        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" warden-dashboard/dist ""
+
+      - name: Publish student web
+        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" student_app/build/web "student"
+
+      - name: Publish APK downloads
+        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" downloads "downloads"
+
+      # -----------------------------------------------------------------------
+      # Smoke tests
+      # -----------------------------------------------------------------------
+      - name: Smoke test API
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 18); do
+            if curl -fsS "${API_BASE_URL}/health/ready" -o health.json; then
+              cat health.json
+              exit 0
+            fi
+            echo "API not ready yet [$attempt]"
+            sleep 10
+          done
+          echo "::error::API never became ready"
+          exit 1
+
+      - name: Smoke test static site
+        run: |
+          set -euo pipefail
+          curl -fsS "${STATIC_URL}/" -o index.html
+          curl -fsS "${STATIC_URL}/downloads/" -o downloads.html
+          grep -q "HostelGuard" index.html
+          grep -q "Warden-HostelGuard.apk" downloads.html
+          echo "static site OK"
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "## HostelGuard Azure deployment"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Resource group | \`$RESOURCE_GROUP\` |"
+            echo "| Image tag | \`$IMAGE_TAG\` |"
+            echo "| API | ${API_BASE_URL:-not deployed} |"
+            echo "| Dashboard | ${STATIC_URL:-not deployed} |"
+            echo "| Student web | ${STATIC_URL:-not deployed}student/ |"
+            echo "| APK downloads | ${STATIC_URL:-not deployed}downloads/ |"
+            echo "| Migration job | ${MIGRATION_JOB_NAME:-not deployed} |"
+          } >> "$GITHUB_STEP_SUMMARY"

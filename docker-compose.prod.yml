@@ -61,7 +61,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-      target: builder
+      target: migrate
     command: npx prisma migrate deploy
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-hostelguard}:${POSTGRES_PASSWORD:?err}@postgres:5432/hostel_emergency?schema=public

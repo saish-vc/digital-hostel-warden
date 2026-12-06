@@ -20,6 +20,9 @@ google-services.json
 
 *.log
 
+# Built APKs are local artifacts; the Azure pipeline builds them from source.
+downloads/*.apk
+
 # Project-local k6 binary for load-test/sos.js (downloaded, not committed).
 .k6/
 

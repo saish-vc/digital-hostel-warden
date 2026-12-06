@@ -1,0 +1,435 @@
+// =============================================================================
+// HostelGuard — Azure core platform (phase 1 of 2)
+// =============================================================================
+// Creates everything the application images need before they can be deployed:
+//
+//   * Log Analytics + Container Apps environment
+//   * Azure Container Registry (images are pushed after this deployment)
+//   * Azure Database for PostgreSQL Flexible Server + database
+//   * Azure Cache for Redis (TLS only)
+//   * Azure Storage static website (dashboard, student web, APK downloads)
+//   * Key Vault + all application secrets
+//   * User-assigned managed identity with AcrPull + Key Vault Secrets User
+//
+// Phase 2 is infra/apps.bicep. Splitting the deployment is deliberate: the
+// Container Apps cannot start until their images exist in ACR, so the pipeline
+// deploys this file, builds/pushes images, then deploys the apps.
+//
+// Deploy:
+//   az deployment group create -g <rg> -f infra/core.bicep \
+//     -p postgresAdminPassword=... jwtSecret=... metricsToken=... \
+//        twilioAccountSid=... twilioAuthToken=... twilioFromNumber=... \
+//        wardenOncallPhone=...
+// =============================================================================
+
+targetScope = 'resourceGroup'
+
+@description('Azure region for all resources.')
+param location string = resourceGroup().location
+
+@description('Deployment environment name.')
+@allowed(['dev', 'staging', 'prod'])
+param environment string = 'prod'
+
+@description('PostgreSQL administrator login.')
+@minLength(1)
+param postgresAdminLogin string = 'hostelguardadmin'
+
+@description('PostgreSQL administrator password. Use a strong generated value.')
+@secure()
+@minLength(12)
+param postgresAdminPassword string
+
+@description('JWT signing secret (32+ characters).')
+@secure()
+@minLength(32)
+param jwtSecret string
+
+@description('Bearer token required by GET /metrics.')
+@secure()
+@minLength(16)
+param metricsToken string
+
+@description('Twilio Account SID.')
+@secure()
+param twilioAccountSid string
+
+@description('Twilio Auth Token.')
+@secure()
+param twilioAuthToken string
+
+@description('Twilio sender number in E.164 format.')
+@secure()
+param twilioFromNumber string
+
+@description('Warden on-call phone in E.164 format.')
+@secure()
+param wardenOncallPhone string
+
+@description('Base64-encoded Firebase service-account JSON. Leave empty to disable push.')
+@secure()
+param firebaseServiceAccountB64 string = ''
+
+@description('Optional object ID of the deployment principal. When set, it receives Key Vault Secrets Officer on the new vault.')
+param deployerObjectId string = ''
+
+// -----------------------------------------------------------------------------
+// Naming + tags
+// -----------------------------------------------------------------------------
+var suffix = uniqueString(subscription().id, resourceGroup().id)
+var tags = {
+  project: 'HostelGuard'
+  environment: environment
+  managedBy: 'Bicep'
+}
+
+var logAnalyticsName = 'hostelguard-logs-${suffix}'
+var containerEnvName = 'hostelguard-env-${suffix}'
+var acrName = 'hostelguardacr${suffix}'
+var postgresName = 'hostelguard-pg-${suffix}'
+var redisName = 'hostelguard-redis-${suffix}'
+var storageName = 'hostelguard${suffix}'
+var keyVaultName = 'hg-kv-${suffix}'
+var identityName = 'hostelguard-id-${suffix}'
+var databaseName = 'hostel_emergency'
+
+// -----------------------------------------------------------------------------
+// Log Analytics
+// -----------------------------------------------------------------------------
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: logAnalyticsName
+  location: location
+  tags: tags
+  properties: {
+    sku: {
+      name: 'PerGB2018'
+    }
+    retentionInDays: 30
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Container Apps environment
+// -----------------------------------------------------------------------------
+resource containerEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: containerEnvName
+  location: location
+  tags: tags
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logAnalytics.properties.customerId
+        sharedKey: logAnalytics.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Azure Container Registry
+// -----------------------------------------------------------------------------
+resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+  name: acrName
+  location: location
+  tags: tags
+  sku: {
+    name: 'Basic'
+  }
+  properties: {
+    adminUserEnabled: false
+  }
+}
+
+// -----------------------------------------------------------------------------
+// PostgreSQL Flexible Server
+// -----------------------------------------------------------------------------
+resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview' = {
+  name: postgresName
+  location: location
+  tags: tags
+  sku: {
+    name: 'Standard_B1ms'
+    tier: 'Burstable'
+  }
+  properties: {
+    version: '16'
+    administratorLogin: postgresAdminLogin
+    administratorLoginPassword: postgresAdminPassword
+    storage: {
+      storageSizeGB: 32
+      autoGrow: 'Enabled'
+    }
+    backup: {
+      backupRetentionDays: 7
+      geoRedundantBackup: 'Disabled'
+    }
+    highAvailability: {
+      mode: 'Disabled'
+    }
+    network: {
+      publicNetworkAccess: 'Enabled'
+    }
+  }
+}
+
+resource postgresDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2023-12-01-preview' = {
+  parent: postgres
+  name: databaseName
+  properties: {
+    charset: 'UTF8'
+    collation: 'en_US.utf8'
+  }
+}
+
+// Container Apps egress IPs are dynamic, so the demo uses the standard Azure
+// services rule. Production should use VNet integration + a private endpoint.
+resource postgresAzureServicesFirewall 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-12-01-preview' = {
+  parent: postgres
+  name: 'AllowAzureServices'
+  properties: {
+    startIpAddress: '0.0.0.0'
+    endIpAddress: '0.0.0.0'
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Azure Cache for Redis (TLS only, no eviction for BullMQ)
+// -----------------------------------------------------------------------------
+resource redis 'Microsoft.Cache/redis@2024-03-01' = {
+  name: redisName
+  location: location
+  tags: tags
+  properties: {
+    sku: {
+      name: 'Basic'
+      family: 'C'
+      capacity: 0
+    }
+    enableNonSslPort: false
+    minimumTlsVersion: '1.2'
+    redisVersion: '6'
+    redisConfiguration: {
+      'maxmemory-policy': 'noeviction'
+    }
+  }
+}
+
+var redisPrimaryKey = redis.listKeys().primaryKey
+var redisUrl = 'rediss://:${uriComponent(redisPrimaryKey)}@${redis.properties.hostName}:6380'
+
+// -----------------------------------------------------------------------------
+// Storage static website (dashboard at /, student app at /student/, APKs at /downloads/)
+// -----------------------------------------------------------------------------
+resource storage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
+  name: storageName
+  location: location
+  tags: tags
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: true
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobServices 'Microsoft.Storage/storageAccounts/blobServices@2024-01-01' = {
+  parent: storage
+  name: 'default'
+  properties: {
+    deleteRetentionPolicy: {
+      enabled: true
+      days: 7
+    }
+    // Bicep's BlobServicePropertiesProperties type omits staticWebsite even
+    // though the ARM schema documents it. Suppress the known type inaccuracy.
+    #disable-next-line BCP037
+    staticWebsite: {
+      enabled: true
+      indexDocument: 'index.html'
+      error404Document: 'index.html'
+    }
+  }
+}
+
+var staticWebsiteUrl = storage.properties.primaryEndpoints.web
+
+// -----------------------------------------------------------------------------
+// Key Vault + application secrets
+// -----------------------------------------------------------------------------
+resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: keyVaultName
+  location: location
+  tags: tags
+  properties: {
+    tenantId: tenant().tenantId
+    sku: {
+      family: 'A'
+      name: 'standard'
+    }
+    enableRbacAuthorization: true
+    enableSoftDelete: true
+    softDeleteRetentionInDays: 7
+    publicNetworkAccess: 'Enabled'
+    networkAcls: {
+      defaultAction: 'Allow'
+      bypass: 'AzureServices'
+    }
+  }
+}
+
+var postgresFqdn = '${postgres.name}.postgres.database.azure.com'
+var databaseUrl = 'postgresql://${postgresAdminLogin}:${uriComponent(postgresAdminPassword)}@${postgresFqdn}:5432/${databaseName}?schema=public&sslmode=require&connection_limit=5'
+var directDatabaseUrl = 'postgresql://${postgresAdminLogin}:${uriComponent(postgresAdminPassword)}@${postgresFqdn}:5432/${databaseName}?schema=public&sslmode=require'
+
+resource secretDatabaseUrl 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'database-url'
+  properties: {
+    value: databaseUrl
+  }
+}
+
+resource secretDirectDatabaseUrl 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'direct-database-url'
+  properties: {
+    value: directDatabaseUrl
+  }
+}
+
+resource secretRedisUrl 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'redis-url'
+  properties: {
+    value: redisUrl
+  }
+}
+
+resource secretJwt 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'jwt-secret'
+  properties: {
+    value: jwtSecret
+  }
+}
+
+resource secretMetricsToken 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'metrics-token'
+  properties: {
+    value: metricsToken
+  }
+}
+
+resource secretTwilioSid 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'twilio-account-sid'
+  properties: {
+    value: twilioAccountSid
+  }
+}
+
+resource secretTwilioToken 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'twilio-auth-token'
+  properties: {
+    value: twilioAuthToken
+  }
+}
+
+resource secretTwilioFrom 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'twilio-from-number'
+  properties: {
+    value: twilioFromNumber
+  }
+}
+
+resource secretWardenPhone 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'warden-oncall-phone'
+  properties: {
+    value: wardenOncallPhone
+  }
+}
+
+// Empty Firebase config is valid (push disabled), and Key Vault rejects empty
+// secret values, so only create the secret when a value was supplied.
+resource secretFirebase 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(firebaseServiceAccountB64)) {
+  parent: keyVault
+  name: 'firebase-service-account-b64'
+  properties: {
+    value: firebaseServiceAccountB64
+  }
+}
+
+// -----------------------------------------------------------------------------
+// User-assigned managed identity + least-privilege role assignments
+// -----------------------------------------------------------------------------
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: identityName
+  location: location
+  tags: tags
+}
+
+var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
+var keyVaultSecretsOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
+
+resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(acr.id, identity.id, acrPullRoleId)
+  scope: acr
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource keyVaultSecretsUserRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(keyVault.id, identity.id, keyVaultSecretsUserRoleId)
+  scope: keyVault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Optional: lets a deployment principal read/rotate the secrets after the
+// first deployment. The principal still needs User Access Administrator to
+// create this assignment.
+resource deployerSecretsOfficerRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployerObjectId)) {
+  name: guid(keyVault.id, deployerObjectId, keyVaultSecretsOfficerRoleId)
+  scope: keyVault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsOfficerRoleId)
+    principalId: deployerObjectId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Outputs consumed by infra/apps.bicep and the deploy pipeline
+// -----------------------------------------------------------------------------
+output resourceGroupName string = resourceGroup().name
+output location string = location
+output acrName string = acr.name
+output acrLoginServer string = acr.properties.loginServer
+output containerAppsEnvironmentId string = containerEnvironment.id
+output containerAppsDefaultDomain string = containerEnvironment.properties.defaultDomain
+output keyVaultName string = keyVault.name
+output keyVaultUri string = keyVault.properties.vaultUri
+output managedIdentityId string = identity.id
+output managedIdentityClientId string = identity.properties.clientId
+output postgresFqdn string = postgresFqdn
+output postgresDatabaseName string = databaseName
+output redisHostName string = redis.properties.hostName
+output storageAccountName string = storage.name
+output staticWebsiteUrl string = staticWebsiteUrl
+output logAnalyticsWorkspaceId string = logAnalytics.id

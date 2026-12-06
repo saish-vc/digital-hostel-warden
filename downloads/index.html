@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HostelGuard — App Downloads</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 50% -10%, #1e3a5f 0%, #0b1220 55%, #070b14 100%);
+    color: #e8eefc; padding: 28px;
+  }
+  main { width: min(720px, 100%); }
+  h1 { margin: 0 0 6px; font-size: clamp(24px, 4vw, 34px); letter-spacing: .2px; }
+  p.lead { margin: 0 0 26px; color: #9fb1cc; line-height: 1.55; }
+  .card {
+    display: block; text-decoration: none; color: inherit;
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.12);
+    border-radius: 14px; padding: 18px 20px; margin-bottom: 14px;
+    transition: border-color .15s, transform .15s, background .15s;
+  }
+  .card:hover { border-color: #4d9fff; background: rgba(77,159,255,.10); transform: translateY(-1px); }
+  .card strong { display: block; font-size: 17px; margin-bottom: 4px; }
+  .card span { color: #9fb1cc; font-size: 14px; }
+  .meta { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: #7f93b2; }
+  .tag { border: 1px solid rgba(255,255,255,.14); border-radius: 999px; padding: 2px 9px; }
+  footer { margin-top: 22px; font-size: 12px; color: #6f84a4; line-height: 1.6; }
+  code { background: rgba(255,255,255,.07); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>HostelGuard APKs</h1>
+  <p class="lead">Android demo builds. Install on a device running Android 7.0 (API 24) or newer. Enable “Install unknown apps” for your browser when prompted.</p>
+
+  <a class="card" href="Warden-HostelGuard.apk" download>
+    <strong>Warden App</strong>
+    <span>Live alert board, acknowledge, resolve, and leave approvals.</span>
+    <div class="meta"><span class="tag">Android</span><span class="tag">~55 MB</span><span class="tag">minSdk 24</span></div>
+  </a>
+
+  <a class="card" href="Student-HostelGuard.apk" download>
+    <strong>Student App</strong>
+    <span>Raise SOS alerts, track status, and request leave.</span>
+    <div class="meta"><span class="tag">Android</span><span class="tag">~53 MB</span><span class="tag">minSdk 24</span></div>
+  </a>
+
+  <footer>
+    Demo credentials — warden: <code>warden@hostel.local</code> ·
+    students: <code>aarav@hostel.local</code> / <code>diya@hostel.local</code>.
+    Password for all demo accounts: <code>password123</code>.<br />
+    These demo APKs are debug-key signed and not intended for Play Store distribution.
+  </footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,503 @@
+// =============================================================================
+// HostelGuard — Azure Container Apps (phase 2 of 2)
+// =============================================================================
+// Deployed AFTER infra/core.bicep and AFTER the API + migrate images have been
+// pushed to ACR. Creates:
+//
+//   * hostelguard-api-*          external HTTPS ingress, WebSocket-ready
+//   * hostelguard-worker-*       escalation worker (single replica)
+//   * hostelguard-leave-*        leave-overdue worker (single replica)
+//   * hostelguard-migrate-*      manual Container Apps Job (prisma migrate deploy)
+//
+// All secrets are Key Vault references resolved through the user-assigned
+// managed identity created by core.bicep.
+// =============================================================================
+
+targetScope = 'resourceGroup'
+
+@description('Azure region.')
+param location string = resourceGroup().location
+
+@description('Deployment environment name.')
+@allowed(['dev', 'staging', 'prod'])
+param environment string = 'prod'
+
+@description('Container image tag (commit SHA recommended).')
+@minLength(1)
+param imageTag string
+
+@description('ACR login server, e.g. hostelguardacrxxxx.azurecr.io.')
+@minLength(1)
+param acrLoginServer string
+
+@description('Container Apps environment resource ID.')
+@minLength(1)
+param containerAppsEnvironmentId string
+
+@description('Container Apps environment default domain.')
+@minLength(1)
+param containerAppsDefaultDomain string
+
+@description('Key Vault URI (with trailing slash).')
+@minLength(1)
+param keyVaultUri string
+
+@description('User-assigned managed identity resource ID.')
+@minLength(1)
+param managedIdentityId string
+
+@description('Static website origin (no trailing slash).')
+@minLength(1)
+param staticWebsiteUrl string
+
+@description('Whether the Firebase service-account secret exists in Key Vault.')
+param firebaseEnabled bool = false
+
+@description('Optional extra CORS origins, comma separated.')
+param extraCorsOrigins string = ''
+
+@description('Milliseconds before an unacknowledged SOS escalates to SMS.')
+@minValue(1000)
+param escalationDelayMs int = 60000
+
+@description('Minimum API replicas.')
+@minValue(0)
+param apiMinReplicas int = 1
+
+@description('Maximum API replicas.')
+@minValue(1)
+param apiMaxReplicas int = 10
+
+// -----------------------------------------------------------------------------
+// Naming
+// -----------------------------------------------------------------------------
+var suffix = uniqueString(subscription().id, resourceGroup().id)
+var apiName = 'hostelguard-api-${suffix}'
+var workerName = 'hostelguard-worker-${suffix}'
+var leaveWorkerName = 'hostelguard-leave-${suffix}'
+var migrateJobName = 'hostelguard-migrate-${suffix}'
+
+var apiBaseUrl = 'https://${apiName}.${containerAppsDefaultDomain}'
+var staticOrigin = endsWith(staticWebsiteUrl, '/')
+  ? substring(staticWebsiteUrl, 0, length(staticWebsiteUrl) - 1)
+  : staticWebsiteUrl
+var corsOrigins = empty(extraCorsOrigins) ? staticOrigin : '${staticOrigin},${extraCorsOrigins}'
+
+var apiImage = '${acrLoginServer}/hostelguard-api:${imageTag}'
+var migrateImage = '${acrLoginServer}/hostelguard-migrate:${imageTag}'
+
+var kvBase = endsWith(keyVaultUri, '/') ? keyVaultUri : '${keyVaultUri}/'
+var identityMap = {
+  '${managedIdentityId}': {}
+}
+
+// -----------------------------------------------------------------------------
+// Key Vault references (resolved at revision creation time)
+// -----------------------------------------------------------------------------
+var appSecrets = [
+  { name: 'database-url', keyVaultUrl: '${kvBase}secrets/database-url', identity: managedIdentityId }
+  { name: 'direct-database-url', keyVaultUrl: '${kvBase}secrets/direct-database-url', identity: managedIdentityId }
+  { name: 'redis-url', keyVaultUrl: '${kvBase}secrets/redis-url', identity: managedIdentityId }
+  { name: 'jwt-secret', keyVaultUrl: '${kvBase}secrets/jwt-secret', identity: managedIdentityId }
+  { name: 'metrics-token', keyVaultUrl: '${kvBase}secrets/metrics-token', identity: managedIdentityId }
+  { name: 'twilio-account-sid', keyVaultUrl: '${kvBase}secrets/twilio-account-sid', identity: managedIdentityId }
+  { name: 'twilio-auth-token', keyVaultUrl: '${kvBase}secrets/twilio-auth-token', identity: managedIdentityId }
+  { name: 'twilio-from-number', keyVaultUrl: '${kvBase}secrets/twilio-from-number', identity: managedIdentityId }
+  { name: 'warden-oncall-phone', keyVaultUrl: '${kvBase}secrets/warden-oncall-phone', identity: managedIdentityId }
+]
+
+var firebaseSecret = firebaseEnabled
+  ? [{ name: 'firebase-service-account-b64', keyVaultUrl: '${kvBase}secrets/firebase-service-account-b64', identity: managedIdentityId }]
+  : []
+
+var allSecrets = concat(appSecrets, firebaseSecret)
+
+var firebaseEnv = firebaseEnabled
+  ? [{ name: 'FIREBASE_SERVICE_ACCOUNT_B64', secretRef: 'firebase-service-account-b64' }]
+  : []
+
+// -----------------------------------------------------------------------------
+// Shared environment variables
+// -----------------------------------------------------------------------------
+var apiEnv = concat([
+  { name: 'NODE_ENV', value: 'production' }
+  { name: 'PORT', value: '3001' }
+  { name: 'DATABASE_URL', secretRef: 'database-url' }
+  { name: 'DIRECT_DATABASE_URL', secretRef: 'direct-database-url' }
+  { name: 'REDIS_URL', secretRef: 'redis-url' }
+  { name: 'JWT_SECRET', secretRef: 'jwt-secret' }
+  { name: 'JWT_EXPIRES_IN', value: '7d' }
+  { name: 'METRICS_TOKEN', secretRef: 'metrics-token' }
+  { name: 'CORS_ORIGIN', value: corsOrigins }
+  { name: 'DASHBOARD_URL', value: staticOrigin }
+  // Azure ingress terminates TLS and forwards X-Forwarded-Proto; letting the
+  // app redirect again creates probe/redirect loops.
+  { name: 'ENABLE_HTTPS_REDIRECT', value: 'false' }
+  // Container Apps external ingress is one trusted proxy hop.
+  { name: 'TRUST_PROXY_HOPS', value: '1' }
+  { name: 'SMS_PROVIDER', value: 'twilio' }
+  { name: 'TWILIO_ACCOUNT_SID', secretRef: 'twilio-account-sid' }
+  { name: 'TWILIO_AUTH_TOKEN', secretRef: 'twilio-auth-token' }
+  { name: 'TWILIO_FROM_NUMBER', secretRef: 'twilio-from-number' }
+  { name: 'WARDEN_ONCALL_PHONE', secretRef: 'warden-oncall-phone' }
+  { name: 'ESCALATION_DELAY_MS', value: string(escalationDelayMs) }
+  { name: 'INTERNAL_API_URL', value: apiBaseUrl }
+  { name: 'LOG_LEVEL', value: 'info' }
+  { name: 'RATE_LIMIT_ENABLED', value: 'true' }
+], firebaseEnv)
+
+var escalationWorkerEnv = [
+  { name: 'NODE_ENV', value: 'production' }
+  { name: 'DATABASE_URL', secretRef: 'database-url' }
+  { name: 'DIRECT_DATABASE_URL', secretRef: 'direct-database-url' }
+  { name: 'REDIS_URL', secretRef: 'redis-url' }
+  { name: 'METRICS_TOKEN', secretRef: 'metrics-token' }
+  { name: 'TWILIO_ACCOUNT_SID', secretRef: 'twilio-account-sid' }
+  { name: 'TWILIO_AUTH_TOKEN', secretRef: 'twilio-auth-token' }
+  { name: 'TWILIO_FROM_NUMBER', secretRef: 'twilio-from-number' }
+  { name: 'WARDEN_ONCALL_PHONE', secretRef: 'warden-oncall-phone' }
+  { name: 'SMS_PROVIDER', value: 'twilio' }
+  { name: 'WORKER_METRICS_PORT', value: '4001' }
+  { name: 'INTERNAL_API_URL', value: apiBaseUrl }
+  { name: 'LOG_LEVEL', value: 'info' }
+]
+
+var leaveWorkerEnv = [
+  { name: 'NODE_ENV', value: 'production' }
+  { name: 'DATABASE_URL', secretRef: 'database-url' }
+  { name: 'DIRECT_DATABASE_URL', secretRef: 'direct-database-url' }
+  { name: 'REDIS_URL', secretRef: 'redis-url' }
+  { name: 'METRICS_TOKEN', secretRef: 'metrics-token' }
+  { name: 'LEAVE_WORKER_METRICS_PORT', value: '4002' }
+  { name: 'LOG_LEVEL', value: 'info' }
+]
+
+// -----------------------------------------------------------------------------
+// API Container App
+// -----------------------------------------------------------------------------
+resource api 'Microsoft.App/containerApps@2024-03-01' = {
+  name: apiName
+  location: location
+  tags: {
+    project: 'HostelGuard'
+    environment: environment
+    managedBy: 'Bicep'
+  }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: identityMap
+  }
+  properties: {
+    managedEnvironmentId: containerAppsEnvironmentId
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: true
+        targetPort: 3001
+        transport: 'auto'
+        allowInsecure: false
+        stickySessions: {
+          affinity: 'sticky'
+        }
+        traffic: [
+          {
+            latestRevision: true
+            weight: 100
+          }
+        ]
+      }
+      registries: [
+        {
+          server: acrLoginServer
+          identity: managedIdentityId
+        }
+      ]
+      secrets: allSecrets
+    }
+    template: {
+      revisionSuffix: toLower(imageTag)
+      containers: [
+        {
+          name: 'api'
+          image: apiImage
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: apiEnv
+          probes: [
+            {
+              type: 'Startup'
+              httpGet: {
+                path: '/health/ready'
+                port: 3001
+              }
+              initialDelaySeconds: 5
+              periodSeconds: 5
+              failureThreshold: 30
+              timeoutSeconds: 3
+            }
+            {
+              type: 'Liveness'
+              httpGet: {
+                path: '/health'
+                port: 3001
+              }
+              periodSeconds: 30
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+            {
+              type: 'Readiness'
+              httpGet: {
+                path: '/health/ready'
+                port: 3001
+              }
+              periodSeconds: 10
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: apiMinReplicas
+        maxReplicas: apiMaxReplicas
+        rules: [
+          {
+            name: 'http'
+            http: {
+              metadata: {
+                concurrentRequests: '100'
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Escalation worker (single replica: BullMQ owns the queue lock)
+// -----------------------------------------------------------------------------
+resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
+  name: workerName
+  location: location
+  tags: {
+    project: 'HostelGuard'
+    environment: environment
+    managedBy: 'Bicep'
+  }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: identityMap
+  }
+  properties: {
+    managedEnvironmentId: containerAppsEnvironmentId
+    configuration: {
+      activeRevisionsMode: 'Single'
+      // Internal ingress makes GET /metrics scrapeable inside the environment
+      // without exposing the worker to the public internet.
+      ingress: {
+        external: false
+        targetPort: 4001
+        transport: 'auto'
+      }
+      registries: [
+        {
+          server: acrLoginServer
+          identity: managedIdentityId
+        }
+      ]
+      secrets: allSecrets
+    }
+    template: {
+      revisionSuffix: toLower(imageTag)
+      containers: [
+        {
+          name: 'escalation-worker'
+          image: apiImage
+          command: [
+            'node'
+            'dist/workers/escalation.worker.js'
+          ]
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+          env: escalationWorkerEnv
+          probes: [
+            {
+              type: 'Liveness'
+              tcpSocket: {
+                port: 4001
+              }
+              periodSeconds: 30
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+            {
+              type: 'Readiness'
+              tcpSocket: {
+                port: 4001
+              }
+              periodSeconds: 10
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 1
+        maxReplicas: 1
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Leave-overdue worker (single replica)
+// -----------------------------------------------------------------------------
+resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = {
+  name: leaveWorkerName
+  location: location
+  tags: {
+    project: 'HostelGuard'
+    environment: environment
+    managedBy: 'Bicep'
+  }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: identityMap
+  }
+  properties: {
+    managedEnvironmentId: containerAppsEnvironmentId
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: false
+        targetPort: 4002
+        transport: 'auto'
+      }
+      registries: [
+        {
+          server: acrLoginServer
+          identity: managedIdentityId
+        }
+      ]
+      secrets: allSecrets
+    }
+    template: {
+      revisionSuffix: toLower(imageTag)
+      containers: [
+        {
+          name: 'leave-worker'
+          image: apiImage
+          command: [
+            'node'
+            'dist/workers/leave-overdue.worker.js'
+          ]
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+          env: leaveWorkerEnv
+          probes: [
+            {
+              type: 'Liveness'
+              tcpSocket: {
+                port: 4002
+              }
+              periodSeconds: 30
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+            {
+              type: 'Readiness'
+              tcpSocket: {
+                port: 4002
+              }
+              periodSeconds: 10
+              failureThreshold: 3
+              timeoutSeconds: 5
+            }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 1
+        maxReplicas: 1
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Database migration job (manual trigger; started by the deploy pipeline)
+// -----------------------------------------------------------------------------
+resource migrateJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: migrateJobName
+  location: location
+  tags: {
+    project: 'HostelGuard'
+    environment: environment
+    managedBy: 'Bicep'
+  }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: identityMap
+  }
+  properties: {
+    environmentId: containerAppsEnvironmentId
+    configuration: {
+      triggerType: 'Manual'
+      replicaTimeout: 1800
+      replicaRetryLimit: 1
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      registries: [
+        {
+          server: acrLoginServer
+          identity: managedIdentityId
+        }
+      ]
+      secrets: allSecrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'migrate'
+          image: migrateImage
+          command: [
+            'npx'
+            'prisma'
+            'migrate'
+            'deploy'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: [
+            { name: 'DATABASE_URL', secretRef: 'database-url' }
+            { name: 'DIRECT_DATABASE_URL', secretRef: 'direct-database-url' }
+          ]
+        }
+      ]
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Outputs
+// -----------------------------------------------------------------------------
+output apiAppName string = api.name
+output apiBaseUrl string = apiBaseUrl
+output workerAppName string = escalationWorker.name
+output leaveWorkerAppName string = leaveWorker.name
+output migrationJobName string = migrateJob.name
+output staticWebsiteUrl string = staticOrigin

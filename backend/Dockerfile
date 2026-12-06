@@ -15,9 +15,11 @@
 #           node dist/workers/escalation.worker.js
 # =============================================================================
 
-# Pin the runtime: alpine + Node 22 matches CI (node 22) and the lockfile.
-ARG NODE_VERSION=22.11.0
-FROM node:${NODE_VERSION}-alpine3.20 AS base
+# Pin the runtime: Alpine + Node 22 matches CI (node 22) and the lockfile.
+# 22.13+ is required by locked dependencies (jwks-rsa >=22.12, vite >=22.12,
+# @faker-js/faker >=22.13). Keep this pinned to a current 22.x patch.
+ARG NODE_VERSION=22.23.5
+FROM node:${NODE_VERSION}-alpine3.25 AS base
 
 # Prisma's musl engine links against OpenSSL 3; Alpine does not ship it.
 RUN apk add --no-cache openssl

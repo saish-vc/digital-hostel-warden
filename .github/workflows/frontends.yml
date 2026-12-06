@@ -1,0 +1,62 @@
+name: Frontends
+
+# Build validation for the web surfaces that are deployed to Azure Storage.
+# The warden Flutter app has its own workflow; this covers the dashboard and
+# the student web build (the student app has no unit-test suite yet).
+
+on:
+  push:
+    paths:
+      - 'warden-dashboard/**'
+      - 'student_app/**'
+      - 'downloads/**'
+      - '.github/workflows/frontends.yml'
+  pull_request:
+    paths:
+      - 'warden-dashboard/**'
+      - 'student_app/**'
+      - 'downloads/**'
+      - '.github/workflows/frontends.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  dashboard:
+    name: Warden dashboard build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: warden-dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: warden-dashboard/package-lock.json
+      - run: npm ci
+      - name: Build (tsc + vite)
+        env:
+          VITE_API_URL: https://api.example.invalid
+        run: npm run build
+
+  student-web:
+    name: Student web build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: student_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - name: Build web
+        run: flutter build web --release --base-href /student/ --dart-define=API_BASE_URL=https://api.example.invalid

@@ -54,6 +54,28 @@ export function productionEnvProblems(
   if (options.sms !== false) {
     if (env.SMS_PROVIDER === 'mock') {
       problems.push('SMS_PROVIDER=mock is development-only; configure twilio');
+    } else {
+      const twilioVars = [
+        'TWILIO_ACCOUNT_SID',
+        'TWILIO_AUTH_TOKEN',
+        'TWILIO_FROM_NUMBER',
+        'WARDEN_ONCALL_PHONE',
+      ] as const;
+      for (const key of twilioVars) {
+        const val = env[key];
+        if (!val || val.includes(PLACEHOLDER)) {
+          problems.push(`${key} is missing or still contains CHANGE-ME`);
+        }
+      }
+      if (
+        env.WARDEN_ONCALL_PHONE &&
+        !env.WARDEN_ONCALL_PHONE.includes(PLACEHOLDER) &&
+        !/^\+\d{7,15}$/.test(env.WARDEN_ONCALL_PHONE)
+      ) {
+        problems.push(
+          'WARDEN_ONCALL_PHONE must be in E.164 format (+ followed by 7-15 digits)',
+        );
+      }
     }
   }
 

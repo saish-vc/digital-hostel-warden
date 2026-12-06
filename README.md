@@ -162,7 +162,7 @@ dashboard. See `docs/DEMO_SETUP.md` for the scrape config and the
 
 ```bash
 cd backend
-npm test                    # 74 passed, 1 skipped (opt-in index test)
+npm test                    # 121 passed, 1 skipped (opt-in index test)
 npm run test:multi-instance # needs PM2 stopped; proves cross-instance fan-out
 RUN_INDEX_TEST=true npm test -- tests/index.test.ts
 node scripts/secret-scan-check.cjs   # CLEAN — 0 hits
@@ -201,11 +201,16 @@ the dashboard pill reads `SMS is not configured` when Twilio is absent.
 | `docs/AUDIT.md` | Security review |
 | `docs/LOAD_TEST_RESULTS.md` | k6 results |
 | `docs/hostel-emergency-system-architecture.md` | Full design document |
+| `docs/AZURE_DEPLOYMENT.md` | Azure Container Apps runbook (Bicep, OIDC, secrets, operations) |
+| `docs/AZURE_READINESS.md` | Azure readiness checklist and residual risks |
 
 ---
 
 ## Status
 
-Feature-complete and demo-ready. Not deployed to production: Twilio, FCM and an
-Android emulator are unconfigured on the build machine, and HTTPS termination
-plus token refresh are documented next steps rather than implemented ones.
+Feature-complete and demo-ready. Azure deployment assets are in place:
+`infra/core.bicep` + `infra/apps.bicep`, the OIDC `Deploy to Azure` workflow,
+Key Vault/managed-identity wiring, and a Storage static website for the
+dashboard, student web app, and APKs. The first live deployment still needs an
+Azure subscription plus Twilio/FCM credentials; release-signed APKs and private
+networking remain production hardening items (`docs/AZURE_READINESS.md`).

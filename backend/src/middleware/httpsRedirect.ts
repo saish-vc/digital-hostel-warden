@@ -33,7 +33,12 @@ export function httpsRedirectEnabled(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 /** Exact paths that skip the redirect even when it is enabled. */
-const REDIRECT_EXEMPT_PATHS = new Set(['/health', '/health/ready', '/metrics']);
+const REDIRECT_EXEMPT_PATHS = new Set([
+  '/health',
+  '/health/ready',
+  '/metrics',
+  '/internal/escalation-result',
+]);
 
 export function httpsRedirect() {
   return (req: Request, res: Response, next: NextFunction): void => {

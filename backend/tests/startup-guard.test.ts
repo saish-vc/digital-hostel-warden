@@ -14,6 +14,10 @@ const base: NodeJS.ProcessEnv = {
   JWT_SECRET: 'a'.repeat(48),
   METRICS_TOKEN: 'm'.repeat(32),
   SMS_PROVIDER: 'twilio',
+  TWILIO_ACCOUNT_SID: 'AC00000000000000000000000000000000',
+  TWILIO_AUTH_TOKEN: 'test-auth-token-placeholder',
+  TWILIO_FROM_NUMBER: '+15550000001',
+  WARDEN_ONCALL_PHONE: '+15550000002',
 };
 
 describe('productionEnvProblems', () => {
@@ -66,6 +70,17 @@ describe('productionEnvProblems', () => {
   it('rejects SMS_PROVIDER=mock', () => {
     expect(productionEnvProblems({ ...base, SMS_PROVIDER: 'mock' })).toContain(
       'SMS_PROVIDER=mock is development-only; configure twilio',
+    );
+  });
+
+  it('rejects missing Twilio credentials and invalid WARDEN_ONCALL_PHONE', () => {
+    expect(
+      productionEnvProblems({ ...base, TWILIO_ACCOUNT_SID: '' }),
+    ).toContain('TWILIO_ACCOUNT_SID is missing or still contains CHANGE-ME');
+    expect(
+      productionEnvProblems({ ...base, WARDEN_ONCALL_PHONE: '9999999999' }),
+    ).toContain(
+      'WARDEN_ONCALL_PHONE must be in E.164 format (+ followed by 7-15 digits)',
     );
   });
 
