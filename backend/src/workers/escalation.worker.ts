@@ -7,6 +7,10 @@ import { register } from '../config/metrics';
 import { assertProductionEnv } from '../config/validateEnv';
 import type { EscalationJobData } from '../queues/escalation.queue';
 import { processEscalationJob } from './escalation.processor';
+import {
+  RECONCILE_INTERVAL_MS,
+  reconcilePendingEscalations,
+} from './escalation.reconciler';
 
 assertProductionEnv(process.env, { jwt: false });
 
@@ -86,8 +90,24 @@ const worker = new Worker<EscalationJobData>('escalation', processEscalationJob,
   concurrency: 1,
 });
 
+let reconcileTimer: NodeJS.Timeout | undefined;
+
+function runReconciliation(): void {
+  reconcilePendingEscalations().catch((error) => {
+    logger.error(
+      { err: error instanceof Error ? error.message : error },
+      '[worker] escalation reconciliation failed',
+    );
+  });
+}
+
 worker.on('ready', () => {
   logger.info({ queue: 'escalation' }, '[worker] Escalation worker ready');
+  runReconciliation();
+  if (!reconcileTimer) {
+    reconcileTimer = setInterval(runReconciliation, RECONCILE_INTERVAL_MS);
+    reconcileTimer.unref();
+  }
 });
 
 worker.on('failed', (job, error) => {
@@ -108,6 +128,10 @@ worker.on('error', (error) => {
 
 async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, '[worker] signal received, closing worker');
+  if (reconcileTimer) {
+    clearInterval(reconcileTimer);
+    reconcileTimer = undefined;
+  }
   metricsServer.close();
   try {
     // Await close() so any in-flight job attempt finishes cleanly and the
