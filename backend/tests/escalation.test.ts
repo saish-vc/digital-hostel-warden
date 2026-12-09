@@ -41,6 +41,7 @@ import {
   escalationQueue,
 } from '../src/queues/escalation.queue';
 import { processEscalationJob } from '../src/workers/escalation.processor';
+import { reconcilePendingEscalations } from '../src/workers/escalation.reconciler';
 import { sendEscalationSms } from '../src/services/sms.service';
 import { clearAlertsAndQueue, resetDatabaseOnly } from './helpers/db';
 import { bearer, createAlert, createStudent, createWarden, tokenFor } from './helpers/factories';
@@ -398,5 +399,91 @@ describe('resilience', () => {
     // Clean up so the worker cannot fire this job into the next test.
     const job = await escalationQueue.getJob(escalationJobId(alert.id));
     await job?.remove();
+  });
+});
+
+describe('reconciliation after Redis flush', () => {
+  it('fires exactly one escalation for a PENDING alert after Redis is flushed', async () => {
+    const student = await createStudent();
+    // Created 2 minutes ago — well past the 500ms test delay, so it should
+    // escalate immediately on reconciliation.
+    const alert = await prisma.emergencyAlert.create({
+      data: {
+        studentId: student.id,
+        type: 'MEDICAL',
+        status: 'PENDING',
+        createdAt: new Date(Date.now() - 120_000),
+      },
+    });
+
+    // Simulate Redis data loss (flush the test DB's BullMQ keys).
+    const redis = createRedisConnection();
+    try {
+      await redis.flushdb();
+    } finally {
+      redis.disconnect();
+    }
+
+    const result = await reconcilePendingEscalations();
+    expect(result.enqueuedImmediate).toBe(1);
+
+    await vi.waitFor(
+      () => {
+        expect(twilioMock.createMessage).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 8_000, interval: 50 },
+    );
+
+    const updated = await prisma.emergencyAlert.findUniqueOrThrow({
+      where: { id: alert.id },
+    });
+    expect(updated.escalatedAt).not.toBeNull();
+  });
+
+  it('never escalates an already-acknowledged alert on reconciliation', async () => {
+    const student = await createStudent();
+    const warden = await createWarden();
+    await prisma.emergencyAlert.create({
+      data: {
+        studentId: student.id,
+        type: 'MEDICAL',
+        status: 'ACKNOWLEDGED',
+        acknowledgedBy: warden.id,
+        acknowledgedAt: new Date(),
+        createdAt: new Date(Date.now() - 120_000),
+      },
+    });
+
+    const result = await reconcilePendingEscalations();
+    expect(result.checked).toBe(0);
+
+    await sleep(650);
+    expect(twilioMock.createMessage).not.toHaveBeenCalled();
+  });
+
+  it('produces no duplicate SMS when reconciliation runs twice', async () => {
+    const student = await createStudent();
+    await createAlert(student.id);
+
+    const redis = createRedisConnection();
+    try {
+      await redis.flushdb();
+    } finally {
+      redis.disconnect();
+    }
+
+    await reconcilePendingEscalations();
+    await reconcilePendingEscalations();
+
+    await vi.waitFor(
+      () => {
+        expect(twilioMock.createMessage).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 8_000, interval: 50 },
+    );
+
+    // Give enough time for any duplicate job to fire if one had been queued.
+    await sleep(700);
+    expect(twilioMock.createMessage).toHaveBeenCalledTimes(1);
   });
 });
