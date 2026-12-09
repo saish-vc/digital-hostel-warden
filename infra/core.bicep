@@ -73,6 +73,19 @@ param firebaseServiceAccountB64 string = ''
 @description('Optional object ID of the deployment principal. When set, it receives Key Vault Secrets Officer on the new vault.')
 param deployerObjectId string = ''
 
+@description('Azure Cache for Redis SKU name. Dev may use Basic; production defaults to Premium for persistence and VNet/private endpoint support.')
+@allowed(['Basic', 'Standard', 'Premium'])
+param redisSkuName string = environment == 'prod' ? 'Premium' : 'Basic'
+
+@description('Azure Cache for Redis SKU family (C for Basic/Standard, P for Premium).')
+@allowed(['C', 'P'])
+param redisSkuFamily string = redisSkuName == 'Premium' ? 'P' : 'C'
+
+@description('Azure Cache for Redis SKU capacity (0-6 for C family, 1-5 for P family).')
+@minValue(0)
+@maxValue(6)
+param redisSkuCapacity int = redisSkuName == 'Premium' ? 1 : 0
+
 // -----------------------------------------------------------------------------
 // Naming + tags
 // -----------------------------------------------------------------------------
@@ -202,9 +215,9 @@ resource redis 'Microsoft.Cache/redis@2024-03-01' = {
   tags: tags
   properties: {
     sku: {
-      name: 'Basic'
-      family: 'C'
-      capacity: 0
+      name: redisSkuName
+      family: redisSkuFamily
+      capacity: redisSkuCapacity
     }
     enableNonSslPort: false
     minimumTlsVersion: '1.2'

@@ -239,7 +239,7 @@ optional `VITE_FIREBASE_*` values, then `npm run build`.
 | ACR | `hostelguardacr<suffix>` | admin user disabled |
 | PostgreSQL | `hostelguard-pg-<suffix>` | v16, B1ms, 32 GB, 7-day backup |
 | PostgreSQL DB | `hostel_emergency` | UTF8 |
-| Redis | `hostelguard-redis-<suffix>` | Basic C0, TLS 1.2+, noeviction |
+| Redis | `hostelguard-redis-<suffix>` | `Premium P1` in prod (persistence-capable), `Basic C0` in dev; TLS 1.2+, `noeviction` |
 | Storage | `hostelguard<suffix>` | static website `$web` |
 | Key Vault | `hg-kv-<suffix>` | RBAC, soft delete, secrets below |
 | Managed identity | `hostelguard-id-<suffix>` | AcrPull + Key Vault Secrets User |
@@ -332,12 +332,15 @@ force a new revision.
 | Resource | Approx. monthly |
 | --- | --- |
 | PostgreSQL B1ms + 32 GB | $13–20 |
-| Redis Basic C0 | $16–20 |
+| Redis (`Basic C0` dev / `Premium P1` prod) | $16–20 (dev) / ~$400–430 (prod) |
 | Container Apps (1–2 replicas, low traffic) | $0–30 |
 | ACR Basic | $5 |
 | Storage + Log Analytics | $1–10 |
 | Key Vault | <$1 |
-| **Total** | **~$40–85** |
+| **Total (dev / demo)** | **~$40–85** |
+| **Total (prod with Premium Redis)** | **~$425–500** |
+
+> **Redis SKU & cost note:** `Basic C0` (~$16–20/mo) has no SLA and no disk persistence, so a Redis restart flushes BullMQ escalation jobs (the escalation worker's Postgres reconciliation recovers them within 30s, but `Basic` is still dev/demo-only). `Premium P1` (~$400–430/mo) adds RDB/AOF persistence, replication SLA, and VNet/private endpoint support; alternatively, **Azure Managed Redis (Balanced B0/B1)** provides persistence at a lower price point in supported regions.
 
 Prices vary by region and usage; use the Azure Pricing Calculator for a quote.
 
