@@ -67,23 +67,33 @@ function assertLocalTarget(url) {
 
 assertLocalTarget(API_URL);
 
+const SMOKE_MODE = __ENV.SMOKE_MODE === 'true';
+const SMOKE_VUS = Number(__ENV.SMOKE_VUS || 2);
+const SMOKE_DURATION = __ENV.SMOKE_DURATION || '10s';
+
 export const options = {
   scenarios: {
-    sos_flood: {
-      executor: 'ramping-vus',
-      startVUs: 0,
-      stages: [
-        { duration: '10s', target: 10 },
-        { duration: '30s', target: 50 },
-        { duration: '10s', target: 0 },
-      ],
-    },
+    sos_flood: SMOKE_MODE
+      ? {
+          executor: 'constant-vus',
+          vus: SMOKE_VUS,
+          duration: SMOKE_DURATION,
+        }
+      : {
+          executor: 'ramping-vus',
+          startVUs: 0,
+          stages: [
+            { duration: '10s', target: 10 },
+            { duration: '30s', target: 50 },
+            { duration: '10s', target: 0 },
+          ],
+        },
   },
   thresholds: {
-    // The SOS contract: almost every request succeeds, and a p95 under 300ms
-    // keeps the API comfortably inside the "under 100ms when Redis is down"
-    // claim for the non-blocking escalation enqueue.
-    http_req_failed: ['rate<0.01'],
+    // The SOS contract: almost every request succeeds (zero failures in smoke
+    // mode), and a p95 under 300ms keeps the API comfortably inside the
+    // "under 100ms when Redis is down" claim for the non-blocking enqueue.
+    http_req_failed: [SMOKE_MODE ? 'rate==0' : 'rate<0.01'],
     'http_req_duration{name:POST /alerts}': ['p(95)<300'],
   },
 };

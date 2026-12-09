@@ -351,6 +351,25 @@ jobs:
           grep -q "Warden-HostelGuard.apk" downloads.html
           echo "static site OK"
 
+      - name: Set up k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run k6 SOS smoke test
+        env:
+          API_URL: ${{ env.API_BASE_URL }}
+          CLEANUP_TOKEN: ${{ secrets.METRICS_TOKEN }}
+        run: |
+          set -euo pipefail
+          k6 run \
+            -e API_URL="$API_URL" \
+            -e ALLOW_NON_LOCAL=true \
+            -e SMOKE_MODE=true \
+            -e SMOKE_VUS=2 \
+            -e SMOKE_DURATION=10s \
+            -e STUDENTS=2 \
+            -e CLEANUP_TOKEN="$CLEANUP_TOKEN" \
+            load-test/sos.js
+
       - name: Deployment summary
         if: always()
         run: |
