@@ -34,23 +34,72 @@ import { instanceId } from './instance';
  */
 const CENSORED = '[redacted]';
 
-const REDACT_PATHS: readonly string[] = [
-  // Top-level structured fields.
+export const REDACT_PATHS: readonly string[] = [
+  // Top-level structured fields (auth, PII, GPS).
   'passwordHash',
   'password',
   'token',
+  'jwt',
+  'accessToken',
+  'refreshToken',
   'authorization',
+  'name',
+  'studentName',
+  'wardenName',
+  'phone',
+  'phoneNumber',
+  'emergencyContact',
+  'wardenOncallPhone',
+  'latitude',
+  'longitude',
+  'lat',
+  'lon',
+  'lng',
+  'locationAccuracy',
   // If a whole env/config object is ever logged.
+  'JWT_SECRET',
   'TWILIO_AUTH_TOKEN',
+  'TWILIO_FROM_NUMBER',
+  'WARDEN_ONCALL_PHONE',
   'FIREBASE_SERVICE_ACCOUNT_B64',
-  // One level of nesting.
+  // One level of nesting (e.g. { student: { name, emergencyContact }, req: { ... } }).
   '*.passwordHash',
   '*.password',
   '*.token',
+  '*.jwt',
+  '*.accessToken',
+  '*.refreshToken',
   '*.authorization',
+  '*.name',
+  '*.studentName',
+  '*.wardenName',
+  '*.phone',
+  '*.phoneNumber',
+  '*.emergencyContact',
+  '*.wardenOncallPhone',
+  '*.latitude',
+  '*.longitude',
+  '*.lat',
+  '*.lon',
+  '*.lng',
+  '*.locationAccuracy',
+  // Two levels of nesting (e.g. req.body.*, alert.student.*).
+  '*.*.name',
+  '*.*.phone',
+  '*.*.phoneNumber',
+  '*.*.emergencyContact',
+  '*.*.latitude',
+  '*.*.longitude',
+  '*.*.lat',
+  '*.*.lon',
+  '*.*.lng',
+  '*.*.token',
+  '*.*.jwt',
   // pino-http request/response serializers (headers, auth headers).
+  'headers.authorization',
   'req.headers.authorization',
   'req.headers.token',
+  'req.headers["x-auth-token"]',
   'req.headers["x-internal-token"]',
   'req.headers["x-loadtest-token"]',
   'res.headers["www-authenticate"]',
@@ -59,40 +108,41 @@ const REDACT_PATHS: readonly string[] = [
 const isTest = process.env.NODE_ENV === 'test';
 const isProd = process.env.NODE_ENV === 'production';
 
+export function createLogger(
+  destination?: pino.DestinationStream,
+  levelOverride?: pino.LevelWithSilent,
+) {
+  return pino(
+    {
+      level: levelOverride ?? (isTest ? 'silent' : process.env.LOG_LEVEL || 'info'),
+      redact: {
+        paths: [...REDACT_PATHS],
+        censor: CENSORED,
+      },
+      base: {
+        // Every log line carries the instance identity (port / "worker") so
+        // multi-instance logs are distinguishable in a shared `pm2 logs` stream.
+        instanceId: instanceId(),
+      },
+      // Spread keeps `transport` absent outside development — no worker thread
+      // in production or in the vitest threads pool.
+      ...(destination || isProd || isTest
+        ? {}
+        : {
+            transport: {
+              target: 'pino-pretty',
+              options: { colorize: true, translateTime: 'SYS:HH:MM:ss' },
+            },
+          }),
+    },
+    destination,
+  );
+}
+
 /**
  * Development only: pino-pretty (devDependency) runs pino's log lines
  * through a worker thread for coloured, human-readable output.
- *
- * - Node.js workers need the transport only in dev because pino-pretty is a
- *   devDependency and `transport` spawns a worker thread to keep pretty
- *   printing off the hot path.
- * - Production/PM2 stays plain JSON on stdout (machine-parseable).
- * - Tests stay silent: vitest already streams pass/fail lines, and JSON
- *   lines between them would make failures unreadable. The hardening
- *   assertions check METRICS and counters, never log text, so silencing
- *   costs nothing.
  */
-export const logger = pino({
-  level: isTest ? 'silent' : process.env.LOG_LEVEL || 'info',
-  redact: {
-    paths: [...REDACT_PATHS],
-    censor: CENSORED,
-  },
-  base: {
-    // Every log line carries the instance identity (port / "worker") so
-    // multi-instance logs are distinguishable in a shared `pm2 logs` stream.
-    instanceId: instanceId(),
-  },
-  // Spread keeps `transport` absent outside development — no worker thread
-  // in production or in the vitest threads pool.
-  ...(isProd || isTest
-    ? {}
-    : {
-        transport: {
-          target: 'pino-pretty',
-          options: { colorize: true, translateTime: 'SYS:HH:MM:ss' },
-        },
-      }),
-});
+export const logger = createLogger();
 
 export type Logger = typeof logger;
