@@ -86,6 +86,9 @@ param redisSkuFamily string = redisSkuName == 'Premium' ? 'P' : 'C'
 @maxValue(6)
 param redisSkuCapacity int = redisSkuName == 'Premium' ? 1 : 0
 
+@description('When true, isolates PostgreSQL and Redis behind Private Endpoints with a VNet-integrated Container Apps environment and disables public network access.')
+param privateNetworking bool = false
+
 // -----------------------------------------------------------------------------
 // Naming + tags
 // -----------------------------------------------------------------------------
@@ -104,7 +107,45 @@ var redisName = 'hostelguard-redis-${suffix}'
 var storageName = 'hostelguard${suffix}'
 var keyVaultName = 'hg-kv-${suffix}'
 var identityName = 'hostelguard-id-${suffix}'
+var vnetName = 'hostelguard-vnet-${suffix}'
 var databaseName = 'hostel_emergency'
+
+// -----------------------------------------------------------------------------
+// Virtual Network (only created when privateNetworking == true)
+// -----------------------------------------------------------------------------
+resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = if (privateNetworking) {
+  name: vnetName
+  location: location
+  tags: tags
+  properties: {
+    addressSpace: {
+      addressPrefixes: ['10.20.0.0/16']
+    }
+    subnets: [
+      {
+        name: 'container-apps'
+        properties: {
+          addressPrefix: '10.20.0.0/23'
+          delegations: [
+            {
+              name: 'Microsoft.App.environments'
+              properties: {
+                serviceName: 'Microsoft.App/environments'
+              }
+            }
+          ]
+        }
+      }
+      {
+        name: 'private-endpoints'
+        properties: {
+          addressPrefix: '10.20.2.0/24'
+          privateEndpointNetworkPolicies: 'Disabled'
+        }
+      }
+    ]
+  }
+}
 
 // -----------------------------------------------------------------------------
 // Log Analytics
@@ -128,7 +169,16 @@ resource containerEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: containerEnvName
   location: location
   tags: tags
+  dependsOn: [
+    vnet
+  ]
   properties: {
+    vnetConfiguration: privateNetworking
+      ? {
+          infrastructureSubnetId: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, 'container-apps')
+          internal: false
+        }
+      : null
     appLogsConfiguration: {
       destination: 'log-analytics'
       logAnalyticsConfiguration: {
@@ -181,7 +231,7 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview'
       mode: 'Disabled'
     }
     network: {
-      publicNetworkAccess: 'Enabled'
+      publicNetworkAccess: privateNetworking ? 'Disabled' : 'Enabled'
     }
   }
 }
@@ -196,13 +246,70 @@ resource postgresDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2
 }
 
 // Container Apps egress IPs are dynamic, so the demo uses the standard Azure
-// services rule. Production should use VNet integration + a private endpoint.
-resource postgresAzureServicesFirewall 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-12-01-preview' = {
+// services rule when privateNetworking is false. Production privateNetworking
+// removes this rule and routes traffic through the VNet private endpoint.
+resource postgresAzureServicesFirewall 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-12-01-preview' = if (!privateNetworking) {
   parent: postgres
   name: 'AllowAzureServices'
   properties: {
     startIpAddress: '0.0.0.0'
     endIpAddress: '0.0.0.0'
+  }
+}
+
+resource postgresPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = if (privateNetworking) {
+  name: 'privatelink.postgres.database.azure.com'
+  location: 'global'
+  tags: tags
+}
+
+resource postgresPrivateDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = if (privateNetworking) {
+  parent: postgresPrivateDnsZone
+  name: '${vnetName}-pg-link'
+  location: 'global'
+  properties: {
+    virtualNetwork: {
+      id: vnet.id
+    }
+    registrationEnabled: false
+  }
+}
+
+resource postgresPrivateEndpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = if (privateNetworking) {
+  name: '${postgresName}-pe'
+  location: location
+  tags: tags
+  dependsOn: [
+    vnet
+  ]
+  properties: {
+    subnet: {
+      id: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, 'private-endpoints')
+    }
+    privateLinkServiceConnections: [
+      {
+        name: '${postgresName}-plsc'
+        properties: {
+          privateLinkServiceId: postgres.id
+          groupIds: ['postgresqlServer']
+        }
+      }
+    ]
+  }
+}
+
+resource postgresPrivateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-01-01' = if (privateNetworking) {
+  parent: postgresPrivateEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [
+      {
+        name: 'privatelink-postgres'
+        properties: {
+          privateDnsZoneId: postgresPrivateDnsZone.id
+        }
+      }
+    ]
   }
 }
 
@@ -221,10 +328,67 @@ resource redis 'Microsoft.Cache/redis@2024-03-01' = {
     }
     enableNonSslPort: false
     minimumTlsVersion: '1.2'
+    publicNetworkAccess: privateNetworking ? 'Disabled' : 'Enabled'
     redisVersion: '6'
     redisConfiguration: {
       'maxmemory-policy': 'noeviction'
     }
+  }
+}
+
+resource redisPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = if (privateNetworking) {
+  name: 'privatelink.redis.cache.windows.net'
+  location: 'global'
+  tags: tags
+}
+
+resource redisPrivateDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = if (privateNetworking) {
+  parent: redisPrivateDnsZone
+  name: '${vnetName}-redis-link'
+  location: 'global'
+  properties: {
+    virtualNetwork: {
+      id: vnet.id
+    }
+    registrationEnabled: false
+  }
+}
+
+resource redisPrivateEndpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = if (privateNetworking) {
+  name: '${redisName}-pe'
+  location: location
+  tags: tags
+  dependsOn: [
+    vnet
+  ]
+  properties: {
+    subnet: {
+      id: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, 'private-endpoints')
+    }
+    privateLinkServiceConnections: [
+      {
+        name: '${redisName}-plsc'
+        properties: {
+          privateLinkServiceId: redis.id
+          groupIds: ['redisCache']
+        }
+      }
+    ]
+  }
+}
+
+resource redisPrivateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-01-01' = if (privateNetworking) {
+  parent: redisPrivateEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [
+      {
+        name: 'privatelink-redis'
+        properties: {
+          privateDnsZoneId: redisPrivateDnsZone.id
+        }
+      }
+    ]
   }
 }
 
