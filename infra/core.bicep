@@ -433,7 +433,10 @@ resource storage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
   }
   properties: {
     accessTier: 'Hot'
-    allowBlobPublicAccess: true
+    // $web static website serves over *.web.core.windows.net independently of
+    // blob container anonymous access; disabling allowBlobPublicAccess
+    // guarantees no other container on this account can be made public.
+    allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
   }
