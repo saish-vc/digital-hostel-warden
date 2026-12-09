@@ -89,6 +89,31 @@ param redisSkuCapacity int = redisSkuName == 'Premium' ? 1 : 0
 @description('When true, isolates PostgreSQL and Redis behind Private Endpoints with a VNet-integrated Container Apps environment and disables public network access.')
 param privateNetworking bool = false
 
+@description('PostgreSQL backup retention in days (7-35; production defaults to 35).')
+@minValue(7)
+@maxValue(35)
+param postgresBackupRetentionDays int = environment == 'prod' ? 35 : 7
+
+@description('PostgreSQL geo-redundant backup setting.')
+@allowed(['Disabled', 'Enabled'])
+param postgresGeoRedundantBackup string = environment == 'prod' ? 'Enabled' : 'Disabled'
+
+@description('PostgreSQL high-availability mode. Production defaults to ZoneRedundant.')
+@allowed(['Disabled', 'ZoneRedundant', 'SameZone'])
+param postgresHighAvailabilityMode string = environment == 'prod' ? 'ZoneRedundant' : 'Disabled'
+
+@description('PostgreSQL Flexible Server SKU name (ZoneRedundant HA requires GeneralPurpose/MemoryOptimized).')
+param postgresSkuName string = postgresHighAvailabilityMode != 'Disabled' ? 'Standard_D2ds_v4' : 'Standard_B1ms'
+
+@description('PostgreSQL Flexible Server SKU tier.')
+@allowed(['Burstable', 'GeneralPurpose', 'MemoryOptimized'])
+param postgresSkuTier string = postgresHighAvailabilityMode != 'Disabled' ? 'GeneralPurpose' : 'Burstable'
+
+@description('Log Analytics workspace retention in days.')
+@minValue(30)
+@maxValue(730)
+param logAnalyticsRetentionDays int = environment == 'prod' ? 90 : 30
+
 // -----------------------------------------------------------------------------
 // Naming + tags
 // -----------------------------------------------------------------------------
@@ -158,7 +183,7 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
     sku: {
       name: 'PerGB2018'
     }
-    retentionInDays: 30
+    retentionInDays: logAnalyticsRetentionDays
   }
 }
 
@@ -212,8 +237,8 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview'
   location: location
   tags: tags
   sku: {
-    name: 'Standard_B1ms'
-    tier: 'Burstable'
+    name: postgresSkuName
+    tier: postgresSkuTier
   }
   properties: {
     version: '16'
@@ -224,11 +249,11 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview'
       autoGrow: 'Enabled'
     }
     backup: {
-      backupRetentionDays: 7
-      geoRedundantBackup: 'Disabled'
+      backupRetentionDays: postgresBackupRetentionDays
+      geoRedundantBackup: postgresGeoRedundantBackup
     }
     highAvailability: {
-      mode: 'Disabled'
+      mode: postgresHighAvailabilityMode
     }
     network: {
       publicNetworkAccess: privateNetworking ? 'Disabled' : 'Enabled'
