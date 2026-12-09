@@ -330,7 +330,8 @@ resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
           probes: [
             {
               type: 'Liveness'
-              tcpSocket: {
+              httpGet: {
+                path: '/health'
                 port: 4001
               }
               periodSeconds: 30
@@ -339,7 +340,8 @@ resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
             }
             {
               type: 'Readiness'
-              tcpSocket: {
+              httpGet: {
+                path: '/health'
                 port: 4001
               }
               periodSeconds: 10
@@ -407,7 +409,8 @@ resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = {
           probes: [
             {
               type: 'Liveness'
-              tcpSocket: {
+              httpGet: {
+                path: '/health'
                 port: 4002
               }
               periodSeconds: 30
@@ -416,7 +419,8 @@ resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = {
             }
             {
               type: 'Readiness'
-              tcpSocket: {
+              httpGet: {
+                path: '/health'
                 port: 4002
               }
               periodSeconds: 10
@@ -491,6 +495,51 @@ resource migrateJob 'Microsoft.App/jobs@2024-03-01' = {
     }
   }
 }
+
+// -----------------------------------------------------------------------------
+// Azure Monitor alerts (container restarts)
+// -----------------------------------------------------------------------------
+var monitoredApps = [
+  { key: 'api', id: api.id, name: apiName }
+  { key: 'worker', id: escalationWorker.id, name: workerName }
+  { key: 'leave', id: leaveWorker.id, name: leaveWorkerName }
+]
+
+resource containerRestartAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [
+  for app in monitoredApps: {
+    name: '${app.name}-restarts'
+    location: 'global'
+    tags: {
+      project: 'HostelGuard'
+      environment: environment
+      managedBy: 'Bicep'
+    }
+    properties: {
+      description: 'Alert when Container App ${app.name} restarts.'
+      severity: 2
+      enabled: true
+      scopes: [
+        app.id
+      ]
+      evaluationFrequency: 'PT5M'
+      windowSize: 'PT5M'
+      criteria: {
+        'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+        allOf: [
+          {
+            name: 'RestartCount'
+            metricName: 'RestartCount'
+            metricNamespace: 'Microsoft.App/containerApps'
+            operator: 'GreaterThan'
+            threshold: 0
+            timeAggregation: 'Total'
+            criterionType: 'StaticThresholdCriterion'
+          }
+        ]
+      }
+    }
+  }
+]
 
 // -----------------------------------------------------------------------------
 // Outputs

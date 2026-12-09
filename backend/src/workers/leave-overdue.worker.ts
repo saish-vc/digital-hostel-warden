@@ -23,6 +23,12 @@ const WORKER_METRICS_PORT = Number(process.env.LEAVE_WORKER_METRICS_PORT ?? 4002
 const metricsServer = http.createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? '/', 'http://localhost');
 
+  if (requestUrl.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
+
   if (requestUrl.pathname !== '/metrics') {
     res.writeHead(404).end();
     return;
