@@ -12,6 +12,7 @@ import { authenticate, requireRole } from '../middleware/auth';
 import { getIO } from '../sockets';
 import { enqueueEscalation } from '../queues/escalation.queue';
 import { sendAlertPush } from '../services/push.service';
+import { notifyGuardians } from '../services/parent-notify.service';
 
 const router = Router();
 
@@ -137,6 +138,14 @@ router.post(
       } catch (ioErr) {
         logger.warn({ err: ioErr }, '[socket] could not emit leave:created');
       }
+
+      notifyGuardians({
+        kind: 'LEAVE',
+        action: 'CREATED',
+        studentId,
+        resourceId: leave.id,
+        status: leave.status,
+      });
 
       logger.info({ leaveId: leave.id, studentId, type }, '[leave] request submitted');
       res.status(201).json(leave);
@@ -413,6 +422,14 @@ async function cancelOwnLeave(req: Request, res: Response): Promise<void> {
       logger.warn({ err: ioErr }, '[socket] could not emit leave:cancelled');
     }
 
+    notifyGuardians({
+      kind: 'LEAVE',
+      action: 'CANCELLED',
+      studentId,
+      resourceId: id,
+      status: updated.status,
+    });
+
     logger.info({ leaveId: id, studentId }, '[leave] request cancelled by student');
     res.json(updated);
   } catch (error) {
@@ -505,6 +522,14 @@ async function applyReview(
     } catch (ioErr) {
       logger.warn({ err: ioErr }, '[socket] could not emit leave:updated');
     }
+
+    notifyGuardians({
+      kind: 'LEAVE',
+      action: decision,
+      studentId: current.studentId,
+      resourceId: id,
+      status: updated.status,
+    });
 
     logger.info({ leaveId: id, status: decision, wardenId }, '[leave] reviewed by warden');
     res.json(updated);
@@ -599,6 +624,14 @@ router.post(
         logger.warn({ err: ioErr }, '[socket] could not emit leave:departed');
       }
 
+      notifyGuardians({
+        kind: 'LEAVE',
+        action: 'DEPARTED',
+        studentId: leave.studentId,
+        resourceId: id,
+        status: updated.status,
+      });
+
       logger.info({ leaveId: id, wardenId }, '[leave] gate departure recorded');
       res.json(updated);
     } catch (error) {
@@ -654,6 +687,14 @@ router.post(
       } catch (ioErr) {
         logger.warn({ err: ioErr }, '[socket] could not emit leave:returned');
       }
+
+      notifyGuardians({
+        kind: 'LEAVE',
+        action: 'RETURNED',
+        studentId: leave.studentId,
+        resourceId: id,
+        status: updated.status,
+      });
 
       logger.info({ leaveId: id, wardenId }, '[leave] gate return recorded');
       res.json(updated);
@@ -744,6 +785,15 @@ router.post(
       // Push and the 60s escalation are additive and fire-and-forget, exactly
       // as in POST /alerts: Redis being down must not fail the SOS.
       sendAlertPush(alert);
+
+      notifyGuardians({
+        kind: 'ALERT',
+        action: 'CREATED',
+        studentId,
+        resourceId: alert.id,
+        status: alert.status,
+        urgent: true,
+      });
 
       enqueueEscalation(alert.id).catch((error) => {
         logger.error(

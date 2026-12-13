@@ -6,6 +6,7 @@ import '../services/location.dart';
 import 'confirmation_screen.dart';
 import 'leave_status_screen.dart';
 import 'login_screen.dart';
+import 'parent_access_screen.dart';
 
 enum _LocationStatus { ready, locating, unavailable }
 
@@ -147,6 +148,13 @@ class _HomeScreenState extends State<HomeScreen> {
         elevation: 0,
         title: const Text('Hostel SOS'),
         actions: [
+          IconButton(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const ParentAccessScreen()),
+            ),
+            icon: const Icon(Icons.family_restroom_outlined),
+            tooltip: 'Parent access',
+          ),
           IconButton(
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const LeaveStatusScreen()),

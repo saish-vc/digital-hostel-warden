@@ -1,7 +1,10 @@
 # Parent App — Design & Delivery Plan
 
 > Branch: `feature/parent-app`
-> Status: **plan only** — no product code written yet.
+> Status: **Phases 1–2 implemented** — backend (models, auth, linking, reads,
+> sockets, push, audit) and the Flutter `parent_app/` MVP are in this branch and
+> covered by tests. Phase 3 (hardening/pilot) and the five product decisions in
+> §4 remain open.
 > This document is the decision record + build plan for a parent/guardian-facing
 > application that consumes the existing HostelGuard platform.
 
@@ -332,15 +335,19 @@ the bundle.
 | **4. Scale (optional)** | — | Multi-child UI, localization, iOS, safe check-in, weekly digest | Only after pilot data |
 
 ### Acceptance criteria (MVP)
-- [ ] Parent registers, verifies OTP, links to a child, and sees status.
-- [ ] Parent cannot read another child’s alerts/leaves (IDOR suite).
-- [ ] SOS create/ack/resolve appears in the parent app in <2s (socket) and as a
-      push; duplicate transitions do not double-notify.
-- [ ] Leave approve/depart/return/overdue appears in the app.
-- [ ] Revoking a link denies access on the next request, even with a live JWT.
-- [ ] No continuous location is ever stored or shown.
-- [ ] Every read is audit-logged.
-- [ ] p95 <300ms for parent reads under 500 concurrent parents.
+- [x] Parent registers, verifies OTP, links to a child, and sees status.
+- [x] Parent cannot read another child’s alerts/leaves (IDOR suite).
+- [x] SOS create/ack/resolve emits to the parent socket room; duplicate
+      transitions do not double-notify (one emit per transition).
+- [x] Leave approve/depart/return/overdue emits to the parent socket room.
+- [x] Revoking a link denies access on the next request, even with a live JWT.
+- [x] No continuous location is ever stored or shown.
+- [x] Every read is audit-logged (`ParentAuditLog`).
+- [ ] p95 <300ms for parent reads under 500 concurrent parents (needs a load
+      test against staging; not measurable locally).
+- [ ] FCM push delivery on a real device (client registration is deferred until
+      a Firebase project + `google-services.json` exist; sockets + pull-to-refresh
+      work without it).
 
 ---
 
@@ -388,6 +395,73 @@ the bundle.
 3. Approve the data model (§5) and API contract (§6).
 4. Then start Phase 1 with a single additive Prisma migration and the `PARENT`
    role behind a feature flag.
+
+---
+
+## 15. Implementation notes (as built)
+
+Phases 1–2 are implemented on this branch. This section records the places
+where the code made a concrete choice the plan left open.
+
+### Backend
+
+| Area | File |
+| --- | --- |
+| Migration | `backend/prisma/migrations/20261213090000_add_parent_app/migration.sql` |
+| Models | `backend/prisma/schema.prisma` — `Parent`, `ParentStudentLink`, `ParentInvite`, `ParentDeviceToken`, `ConsentRecord`, `ParentAuditLog` |
+| Feature flag | `backend/src/config/features.ts` — `isParentAppEnabled()` (`PARENT_APP_ENABLED`; on in dev/test, off in prod) |
+| Parent auth | `backend/src/services/parent-auth.service.ts` — HMAC-SHA256 OTP, 10-min TTL, 5 attempts, 60-s resend cooldown |
+| Status model | `backend/src/services/parent-status.service.ts` — `ACTIVE_SOS > OVERDUE > AWAY > SAFE` |
+| Notify | `backend/src/services/parent-notify.service.ts` — socket `child:<id>` + data-only FCM, quiet hours, dead-token pruning |
+| Guardian API | `backend/src/routes/parent.routes.ts` |
+| Student consent API | `backend/src/routes/student.routes.ts` |
+
+Choices worth knowing:
+
+- **Invites are a separate model** (`ParentInvite`): one-time, 24-hour TTL,
+  64 bits of entropy, only the SHA-256 of the normalised code is stored. The
+  plan's link row alone cannot express "issued but not yet redeemed".
+- **Redemption creates a `PENDING` link**; only the student's approve call moves
+  it to `ACTIVE` and writes the `ConsentRecord`. A guardian can never
+  self-approve.
+- **Org policy** (`Organization.parentAccessEnabled`,
+  `parentLeaveDetailsEnabled`) is evaluated against the *student's* campus at
+  read time, not the parent's `organizationId`, so a stale tenant binding can
+  never widen access. Legacy students with no organization are treated as
+  enabled (single-tenant demo predates the flags).
+- **Audit writes never fail a read.** `ParentAuditLog` is written for every
+  guardian read and link change; a failed insert is logged and swallowed.
+- **Socket rooms are joined after connect** from `ACTIVE` links only, so a
+  revoked link stops receiving events on reconnect even while its JWT is valid.
+- **Push payloads are data-only and PII-free** (`type`, `action`, `childId`,
+  `resourceId`, `status`, `ts`, `url`). The client builds any notification copy.
+- **`PARENT_OTP_SECRET`** is optional and falls back to `JWT_SECRET`, so rotating
+  the JWT secret does not silently invalidate outstanding activation codes when
+  the dedicated key is set.
+- **SOS location is opt-in per consent.** `SOS_LOCATION` is never granted
+  implicitly; when absent, alert payloads omit coordinates entirely.
+
+### Client
+
+- `parent_app/` — Flutter (Android + web). Screens: login, register, phone
+  verification, home (children + status), child detail (status/alerts/leaves),
+  link a child, settings (notifications, quiet hours, link management, sign
+  out). No location permission is declared.
+- `student_app/` gained a **Parent access** screen (app bar action on the home
+  screen): generates the invite + QR, lists requests, approves with an explicit
+  "share SOS location" switch, and revokes.
+- FCM client registration is deliberately not wired yet: it needs a Firebase
+  project and `google-services.json`, which this environment does not have.
+  Sockets plus pull-to-refresh deliver every update without it.
+
+### Tests
+
+- `backend/tests/parent-auth.test.ts` — register/verify/login, attempt burn-out,
+  resend cooldown, role isolation.
+- `backend/tests/parent-access.test.ts` — invite → redeem → approve → read →
+  revoke, single-use invites, IDOR fail-closed, org kill switch, consent-gated
+  location, leave detail visibility, audit logging, socket room isolation.
+- `parent_app/test/widget_test.dart` — boots to sign-in with no session.
 
 > Locked invariants from `PROJECT_ROADMAP.md` still apply: workers stay
 > single-instance, the escalation idempotency guard stays first, SOS limiters

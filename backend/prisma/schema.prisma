@@ -25,6 +25,14 @@ model Organization {
   createdAt DateTime         @default(now())
   campuses  Campus[]
   alerts    EmergencyAlert[]
+  parents   Parent[]
+
+  // Institution-level policy switches. Both default OFF: a campus must
+  // deliberately opt into guardian access before a single parent link can be
+  // approved. `parentLeaveDetailsEnabled` is the data-minimisation switch for
+  // destination/reason on leave reads.
+  parentAccessEnabled       Boolean @default(false)
+  parentLeaveDetailsEnabled Boolean @default(false)
 }
 
 model Campus {
@@ -67,6 +75,9 @@ model Student {
   block             Block?           @relation(fields: [blockId], references: [id])
   alerts            EmergencyAlert[]
   leaveRequests     LeaveRequest[]
+  parentLinks       ParentStudentLink[]
+  parentInvites     ParentInvite[]
+  consents          ConsentRecord[]
 
   @@index([blockId], map: "idx_students_block")
 }
@@ -161,4 +172,135 @@ model LeaveRequest {
   @@index([studentId, status], map: "idx_leave_student_status")
   @@index([status, departureTime], map: "idx_leave_status_departure")
   @@index([status, expectedReturn], map: "idx_leave_overdue")
+}
+
+// ---------------------------------------------------------------------------
+// Parent / Guardian app (read-only, per-child, consent-gated)
+// ---------------------------------------------------------------------------
+// Design record: docs/PARENT_APP_PLAN.md. Everything here is additive; no
+// existing table is altered destructively. A parent NEVER has a direct
+// Student relation that bypasses ParentStudentLink — every read resolves an
+// ACTIVE link first (IDOR rule in the plan, §6).
+
+model Parent {
+  id          String  @id @default(uuid())
+  name        String
+  email       String  @unique
+  phone       String  @unique // E.164, e.g. +919876543210
+  passwordHash String
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  emailVerified Boolean @default(false)
+  phoneVerified Boolean @default(false)
+
+  // One-time activation code. Only a bcrypt hash is stored; TTL + attempt
+  // cap make the row useless to an attacker who reads the database.
+  verificationCodeHash   String?
+  verificationExpiresAt  DateTime?
+  verificationAttempts   Int       @default(0)
+  lastVerificationSentAt DateTime?
+
+  // Notification preferences (GET/PATCH /parent/notifications/preferences).
+  notificationsEnabled Boolean @default(true)
+  quietHoursStart      String? // "HH:MM", parent-local
+  quietHoursEnd        String? // "HH:MM", parent-local
+  timezone             String  @default("Asia/Kolkata")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  links       ParentStudentLink[]
+  deviceTokens ParentDeviceToken[]
+  consents    ConsentRecord[]
+  auditLogs   ParentAuditLog[]
+  sentInvites ParentInvite[] @relation("ParentInviteUsedBy")
+
+  @@index([organizationId], map: "idx_parents_org")
+}
+
+/// Consent-based link between a guardian and one student. A parent may have
+/// several active links (multi-child), and an institution may revoke any of
+/// them. Reads require status = ACTIVE on EVERY request, so revoking a link
+/// takes effect immediately even while the parent's JWT is still valid.
+model ParentStudentLink {
+  id        String  @id @default(uuid())
+  parentId  String
+  parent    Parent  @relation(fields: [parentId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  status    String    @default("PENDING") // PENDING | ACTIVE | REVOKED
+  invitedBy String? // studentId | wardenId | adminId
+  consentAt DateTime?
+  revokedAt DateTime?
+  revokedBy String?
+  createdAt DateTime  @default(now())
+
+  @@unique([parentId, studentId], map: "uniq_parent_student")
+  @@index([studentId, status], map: "idx_links_student_status")
+}
+
+/// One-time code a student generates to invite a guardian. Only the SHA-256
+/// hash of the code is stored; the plaintext is returned exactly once.
+model ParentInvite {
+  id        String  @id @default(uuid())
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  codeHash  String  @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  usedByParentId String?
+  usedByParent   Parent? @relation("ParentInviteUsedBy", fields: [usedByParentId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+
+  @@index([studentId, expiresAt], map: "idx_parent_invites_student")
+}
+
+/// FCM token per parent device. Kept separate from warden DeviceToken so an
+/// alert fan-out for wardens can never reach a guardian by accident.
+model ParentDeviceToken {
+  id         Int      @id @default(autoincrement())
+  parentId   String
+  parent     Parent   @relation(fields: [parentId], references: [id], onDelete: Cascade)
+  token      String   @unique
+  platform   String   @default("android") // android | ios | web
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+
+  @@index([parentId], map: "idx_parent_tokens")
+}
+
+/// Append-only consent trail. Revocation sets revokedAt; rows are never
+/// updated otherwise. `scopes` is the data-sharing matrix for this link.
+model ConsentRecord {
+  id        String  @id @default(uuid())
+  parentId  String
+  parent    Parent  @relation(fields: [parentId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  scopes    String[] // ["SOS_STATUS", "LEAVE_STATUS", "SOS_LOCATION"]
+  actor     String // STUDENT | GUARDIAN | INSTITUTION
+  grantedAt DateTime @default(now())
+  revokedAt DateTime?
+  ip        String?
+  userAgent String?
+
+  @@index([studentId], map: "idx_consents_student")
+}
+
+/// Parent-side audit trail. One row per read or link change (plan §8).
+model ParentAuditLog {
+  id        String   @id @default(uuid())
+  parentId  String
+  parent    Parent   @relation(fields: [parentId], references: [id], onDelete: Cascade)
+  studentId String?
+  action    String // LOGIN | VIEW_CHILDREN | VIEW_STATUS | VIEW_ALERTS | VIEW_LEAVE | LINK_REDEEMED | LINK_APPROVED | REVOKE
+  resourceId String?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([parentId, createdAt(sort: Desc)], map: "idx_parent_audit")
 }

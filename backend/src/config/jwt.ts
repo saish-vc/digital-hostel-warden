@@ -1,6 +1,6 @@
 import jwt, { SignOptions } from 'jsonwebtoken';
 
-export type Role = 'STUDENT' | 'WARDEN';
+export type Role = 'STUDENT' | 'WARDEN' | 'PARENT';
 
 export interface JwtPayload {
   id: string;
@@ -30,7 +30,9 @@ export function verifyToken(token: string): JwtPayload {
   if (
     typeof decoded === 'string' ||
     typeof decoded.id !== 'string' ||
-    (decoded.role !== 'STUDENT' && decoded.role !== 'WARDEN')
+    (decoded.role !== 'STUDENT' &&
+      decoded.role !== 'WARDEN' &&
+      decoded.role !== 'PARENT')
   ) {
     throw new Error('Invalid token payload');
   }

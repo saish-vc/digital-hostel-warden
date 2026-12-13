@@ -13,6 +13,7 @@ import { sosLimiter } from '../middleware/rateLimiters';
 import { bindUser } from '../middleware/logContext';
 import { getIO } from '../sockets';
 import { sendAlertPush } from '../services/push.service';
+import { notifyGuardians } from '../services/parent-notify.service';
 import {
   cancelEscalation,
   enqueueEscalation,
@@ -179,6 +180,17 @@ router.post(
     // response. The realtime socket path always wins.
     sendAlertPush(alert);
 
+    // Guardians linked to this student get a socket event + data-only push.
+    // Urgent: an unacknowledged SOS bypasses quiet hours.
+    notifyGuardians({
+      kind: 'ALERT',
+      action: 'CREATED',
+      studentId: alert.studentId,
+      resourceId: alert.id,
+      status: alert.status,
+      urgent: true,
+    });
+
     // Schedule the 60s escalation — also fire-and-forget. THE SOS ENDPOINT IS
     // SACRED: if Redis is down or unreachable, this logs an error and the SOS
     // still returns 201 fast. Realtime (socket) and push survive; only the
@@ -333,6 +345,15 @@ router.patch('/:id/acknowledge', authenticate, requireRole('WARDEN'), async (req
   io.to('wardens').emit('alert:updated', alert);
   io.to(`student:${alert.studentId}`).emit('alert:updated', alert);
 
+  notifyGuardians({
+    kind: 'ALERT',
+    action: 'ACKNOWLEDGED',
+    studentId: alert.studentId,
+    resourceId: alert.id,
+    status: alert.status,
+    urgent: true,
+  });
+
   res.json(alert);
 });
 
@@ -474,6 +495,15 @@ router.patch('/:id/resolve', authenticate, requireRole('WARDEN'), async (req, re
   const io = getIO();
   io.to('wardens').emit('alert:resolved', alert);
   io.to(`student:${alert.studentId}`).emit('alert:updated', alert);
+
+  notifyGuardians({
+    kind: 'ALERT',
+    action: 'RESOLVED',
+    studentId: alert.studentId,
+    resourceId: alert.id,
+    status: alert.status,
+    urgent: false,
+  });
 
   res.json(alert);
 });

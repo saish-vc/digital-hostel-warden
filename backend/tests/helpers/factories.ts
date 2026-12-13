@@ -60,6 +60,58 @@ export async function createWarden(overrides: WardenOverrides = {}) {
   });
 }
 
+export interface ParentOverrides {
+  name?: string;
+  email?: string;
+  phone?: string;
+  passwordHash?: string;
+  phoneVerified?: boolean;
+}
+
+export async function createParent(overrides: ParentOverrides = {}) {
+  const passwordHash =
+    overrides.passwordHash ?? (await bcrypt.hash(TEST_PASSWORD, 4));
+
+  return prisma.parent.create({
+    data: {
+      name: overrides.name ?? faker.person.fullName(),
+      email: overrides.email ?? `parent.${randomUUID()}@test.hostel`,
+      phone: overrides.phone ?? `+9198${Math.floor(10_000_000 + Math.random() * 89_999_999)}`,
+      passwordHash,
+      phoneVerified: overrides.phoneVerified ?? true,
+    },
+  });
+}
+
+/**
+ * Create a link directly, bypassing the invite flow. Default ACTIVE +
+ * SOS_STATUS/LEAVE_STATUS consent mirrors what the student approval endpoint
+ * writes.
+ */
+export async function createParentLink(
+  parentId: string,
+  studentId: string,
+  status: 'PENDING' | 'ACTIVE' | 'REVOKED' = 'ACTIVE',
+  scopes: string[] = ['SOS_STATUS', 'LEAVE_STATUS'],
+) {
+  const link = await prisma.parentStudentLink.create({
+    data: {
+      parentId,
+      studentId,
+      status,
+      ...(status === 'ACTIVE' ? { consentAt: new Date() } : {}),
+    },
+  });
+
+  if (status === 'ACTIVE') {
+    await prisma.consentRecord.create({
+      data: { parentId, studentId, scopes, actor: 'STUDENT' },
+    });
+  }
+
+  return link;
+}
+
 export interface AlertOverrides {
   type?: string;
   status?: string;

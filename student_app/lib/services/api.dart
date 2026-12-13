@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -23,6 +24,23 @@ class ApiService {
   static const _tokenKey = 'token';
   static const _userIdKey = 'userId';
   static const _userNameKey = 'userName';
+  static const _requestTimeout = Duration(seconds: 15);
+
+  static Future<http.Response> _run(Future<http.Response> Function() call) async {
+    try {
+      return await call().timeout(_requestTimeout);
+    } on TimeoutException {
+      throw ApiException('Request timed out. Check your mobile data connection.');
+    } on http.ClientException catch (error) {
+      throw ApiException('Network error: ${error.message}');
+    } catch (error) {
+      final msg = error.toString();
+      if (msg.contains('SocketException') || msg.contains('HandshakeException')) {
+        throw ApiException('Cannot reach server. Check your mobile data connection.');
+      }
+      throw ApiException('Network error: $msg');
+    }
+  }
 
   static Future<String?> get token async {
     final prefs = await SharedPreferences.getInstance();
@@ -30,14 +48,16 @@ class ApiService {
   }
 
   static Future<Map<String, dynamic>> login(String email, String password) async {
-    final response = await http.post(
-      Uri.parse('${AppConfig.apiBase}/auth/login'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-        'role': 'STUDENT',
-      }),
+    final response = await _run(
+      () => http.post(
+        Uri.parse('${AppConfig.apiBase}/auth/login'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'email': email,
+          'password': password,
+          'role': 'STUDENT',
+        }),
+      ),
     );
 
     final body = _decode(response);
@@ -81,13 +101,15 @@ class ApiService {
       }
     }
 
-    final response = await http.post(
-      Uri.parse('${AppConfig.apiBase}/alerts'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-      body: jsonEncode(payload),
+    final response = await _run(
+      () => http.post(
+        Uri.parse('${AppConfig.apiBase}/alerts'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode(payload),
+      ),
     );
 
     final body = _decode(response);
@@ -142,13 +164,13 @@ class ApiService {
 
     final http.Response response;
     if (method == 'POST') {
-      response = await http.post(uri, headers: headers, body: jsonEncode(body ?? {}));
+      response = await _run(() => http.post(uri, headers: headers, body: jsonEncode(body ?? {})));
     } else if (method == 'PATCH') {
-      response = await http.patch(uri, headers: headers, body: jsonEncode(body ?? {}));
+      response = await _run(() => http.patch(uri, headers: headers, body: jsonEncode(body ?? {})));
     } else if (method == 'DELETE') {
-      response = await http.delete(uri, headers: headers);
+      response = await _run(() => http.delete(uri, headers: headers));
     } else {
-      response = await http.get(uri, headers: headers);
+      response = await _run(() => http.get(uri, headers: headers));
     }
 
     final decoded = _decode(response);
@@ -217,6 +239,43 @@ class ApiService {
       }
     }
     return _send('POST', '/leaves/$leaveId/emergency', body: payload);
+  }
+
+  // ---------------------------------------------------------------------
+  // Parent / guardian sharing (consent-based, student-controlled)
+  // ---------------------------------------------------------------------
+
+  /// One-time invite for a guardian. The raw code is only ever in this
+  /// response; the server stores a hash.
+  static Future<Map<String, dynamic>> createParentInvite() {
+    return _send('POST', '/students/me/parent-invites', body: {});
+  }
+
+  static Future<List<Map<String, dynamic>>> parentLinks() async {
+    final body = await _send('GET', '/students/me/parent-links');
+    final raw = body['links'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList(growable: false);
+  }
+
+  /// Approving is the consent act. `scopes` defaults to SOS status + leave
+  /// status; add `SOS_LOCATION` only if the student explicitly opts in.
+  static Future<Map<String, dynamic>> approveParentLink(
+    String linkId, {
+    List<String>? scopes,
+  }) {
+    return _send(
+      'POST',
+      '/students/me/parent-links/$linkId/approve',
+      body: {if (scopes != null) 'scopes': scopes},
+    );
+  }
+
+  static Future<Map<String, dynamic>> revokeParentLink(String linkId) {
+    return _send('POST', '/students/me/parent-links/$linkId/revoke');
   }
 
   static Future<String?> userName() async {

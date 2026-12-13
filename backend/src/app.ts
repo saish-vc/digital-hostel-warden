@@ -7,6 +7,8 @@ import { pinoHttp } from 'pino-http';
 import { Server, type Socket } from 'socket.io';
 import { verifyToken, type JwtPayload } from './config/jwt';
 import { logger } from './config/logger';
+import { prisma } from './config/prisma';
+import { isParentAppEnabled } from './config/features';
 import {
   httpRequestsTotal,
   httpRequestDuration,
@@ -28,6 +30,8 @@ import healthRoutes from './routes/health.routes';
 import loadtestRoutes from './routes/loadtest.routes';
 import internalRoutes from './routes/internal.routes';
 import leaveRoutes from './routes/leave.routes';
+import parentRoutes from './routes/parent.routes';
+import studentRoutes from './routes/student.routes';
 
 export interface AppBundle {
   app: express.Express;
@@ -89,11 +93,37 @@ export function createApp(): AppBundle {
   const allowedOrigins = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
+    'http://localhost:8081',
+    'http://127.0.0.1:8081',
     process.env.DASHBOARD_ORIGIN,
     ...(process.env.CORS_ORIGIN ?? '').split(','),
   ]
     .map((origin) => origin?.trim())
     .filter((origin): origin is string => Boolean(origin));
+
+  /**
+   * Dev-only LAN access: a phone opening http://192.168.x.x:5173 sends that
+   * exact origin, which no allowlist entry can know in advance. Accept the two
+   * dev web ports from private-network IPs, and only outside production —
+   * a deployed build keeps the fixed list above.
+   */
+  const isPrivateDevOrigin = (origin: string): boolean => {
+    if (process.env.NODE_ENV === 'production') return false;
+    try {
+      const { protocol, hostname, port } = new URL(origin);
+      if (protocol !== 'http:') return false;
+      if (port !== '5173' && port !== '8081') return false;
+      return (
+        hostname === 'localhost' ||
+        /^127\./.test(hostname) ||
+        /^10\./.test(hostname) ||
+        /^192\.168\./.test(hostname) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(hostname)
+      );
+    } catch {
+      return false;
+    }
+  };
 
   // The TLS-terminating proxy (nginx on the VM, Container Apps ingress in
   // Azure) appends X-Forwarded-For/Proto. Trust exactly that many hops;
@@ -129,7 +159,8 @@ export function createApp(): AppBundle {
 
   // -- 4. Locked CORS --------------------------------------------------------
   // Allowlist = Vite dev origins + DASHBOARD_ORIGIN + comma-separated
-  // CORS_ORIGIN (production hosts). No wildcard and no NODE_ENV bypass.
+  // CORS_ORIGIN (production hosts), plus private-LAN dev origins (see
+  // isPrivateDevOrigin). No wildcard and no blanket NODE_ENV bypass.
   // Every non-listed web origin is REJECTED with a logged, visible reason
   // (cors_origin_rejected in the logs) — callback(null, false) omits the
   // Access-Control-Allow-* headers and the browser's console shows the
@@ -142,7 +173,7 @@ export function createApp(): AppBundle {
           callback(null, true);
           return;
         }
-        if (allowedOrigins.includes(origin)) {
+        if (allowedOrigins.includes(origin) || isPrivateDevOrigin(origin)) {
           callback(null, true);
           return;
         }
@@ -269,6 +300,15 @@ export function createApp(): AppBundle {
   // Singular alias for the same router. The dashboard, Flutter app and
   // existing tests use /leaves; the leave-approval API contract names /leave.
   app.use('/leave', leaveRoutes);
+
+  // Guardian surface. OFF by default in production (src/config/features.ts):
+  // an institution must opt in before any parent route exists at all.
+  if (isParentAppEnabled()) {
+    app.use('/parent', parentRoutes);
+    // Student-side invite/approve/revoke endpoints. Only meaningful with the
+    // parent surface enabled, so they share the flag.
+    app.use('/students', studentRoutes);
+  }
   // Narrow, secret-guarded cleanup door for load-test/sos.js (see the file).
   app.use('/loadtest', loadtestRoutes);
   // Worker -> socket layer relay (see the file for why the worker cannot emit).
@@ -341,10 +381,31 @@ export function createApp(): AppBundle {
   });
 
   io.on('connection', (socket: Socket) => {
-    const user = socket.data.user as { id: string; role: 'STUDENT' | 'WARDEN' };
+    const user = socket.data.user as JwtPayload;
 
     if (user.role === 'WARDEN') {
       socket.join('wardens');
+    } else if (user.role === 'PARENT') {
+      socket.join(`parent:${user.id}`);
+      // Join exactly the child rooms of ACTIVE links. The query runs after
+      // connect so a slow DB never blocks the handshake; events emitted while
+      // it resolves are simply missed and recovered by the REST snapshot.
+      void prisma.parentStudentLink
+        .findMany({
+          where: { parentId: user.id, status: 'ACTIVE' },
+          select: { studentId: true },
+        })
+        .then((links) => {
+          for (const link of links) {
+            socket.join(`child:${link.studentId}`);
+          }
+        })
+        .catch((error) => {
+          logger.warn(
+            { err: error instanceof Error ? error.message : error, parentId: user.id },
+            '[socket] could not resolve parent child rooms',
+          );
+        });
     } else {
       socket.join(`student:${user.id}`);
     }

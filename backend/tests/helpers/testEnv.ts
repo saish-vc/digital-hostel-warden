@@ -91,6 +91,12 @@ process.env.JWT_SECRET =
   process.env.JWT_SECRET ?? 'test-only-jwt-secret-do-not-use-outside-tests';
 process.env.JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN ?? '1h';
 
+// Guardian surface is ON for tests (dev default) and password hashing uses
+// cost 4 exactly like factories.ts / test-seed.ts, keeping registration
+// fixtures inside the suite's time budget.
+process.env.PARENT_APP_ENABLED = 'true';
+process.env.PARENT_BCRYPT_COST = '4';
+
 // Forced, not defaulted: escalation tests measure real wall-clock behaviour
 // and a stray 60000 from the shell would turn a 60s suite into a 10min one.
 process.env.ESCALATION_DELAY_MS = '500';
