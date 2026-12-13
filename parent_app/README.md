@@ -73,6 +73,25 @@ Seeded demo accounts are documented in the repo handoff notes, never here.
 - Quiet hours suppress routine pushes only. An open SOS and an overdue return
   always break through.
 
+## Enabling guardian access for a campus
+
+`Organization.parentAccessEnabled` defaults to **false**, so a freshly migrated
+database returns `403 parent_access_disabled` on redeem for every existing
+campus. That is intentional: an institution opts in. For local development:
+
+```sql
+UPDATE "Organization"
+   SET "parentAccessEnabled" = true,
+       "parentLeaveDetailsEnabled" = true
+ WHERE slug = 'acme-university';
+```
+
+`parentLeaveDetailsEnabled` is the separate switch for showing a leave's
+destination and reason; leave it false to show status and timings only.
+
+Students with no campus (legacy/test fixtures) are treated as enabled, because
+there is no institution that could have opted out.
+
 ## Not wired yet
 
 - **FCM delivery.** The server sends data-only pushes and prunes dead tokens,
