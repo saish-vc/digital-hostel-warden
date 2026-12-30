@@ -3,8 +3,9 @@ import 'package:socket_io_client/socket_io_client.dart' as sio;
 
 import '../config.dart';
 
-/// One socket per app process. The backend verifies the PARENT JWT, joins
-/// `parent:<id>` and the `child:<id>` room for every ACTIVE link.
+/// One socket per app process. The backend verifies the PARENT JWT and joins
+/// only the guardian's own `parent:<id>` room; it fans out child events to
+/// the rooms of guardians with an ACTIVE link at notify time.
 ///
 /// Events carry identifiers + status only (no child name / room / location),
 /// so the UI refetches the authorised REST snapshot instead of trusting a

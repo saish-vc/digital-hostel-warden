@@ -2,15 +2,23 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config.dart';
+import 'session_store.dart';
 
 class ApiException implements Exception {
-  ApiException(this.message, {this.statusCode, this.retryAfterSeconds});
+  ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.retryAfterSeconds,
+  });
 
   final String message;
   final int? statusCode;
+
+  /// Machine-readable server code (for example `pass_closed`).
+  final String? code;
 
   /// Seconds to wait before re-enabling the SOS button (from the 429
   /// body's `retryAfter`). UI code uses it to schedule the cooldown timer.
@@ -21,9 +29,6 @@ class ApiException implements Exception {
 }
 
 class ApiService {
-  static const _tokenKey = 'token';
-  static const _userIdKey = 'userId';
-  static const _userNameKey = 'userName';
   static const _requestTimeout = Duration(seconds: 15);
 
   static Future<http.Response> _run(Future<http.Response> Function() call) async {
@@ -42,9 +47,11 @@ class ApiService {
     }
   }
 
-  static Future<String?> get token async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_tokenKey);
+  static Future<String?> get token => SessionStore.readToken();
+
+  static Future<bool> hasSession() async {
+    final value = await token;
+    return value != null && value.isNotEmpty;
   }
 
   static Future<Map<String, dynamic>> login(String email, String password) async {
@@ -71,10 +78,11 @@ class ApiService {
 
     final user = Map<String, dynamic>.from(body['user'] as Map);
 
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_tokenKey, body['token'] as String);
-    await prefs.setString(_userIdKey, user['id'] as String);
-    await prefs.setString(_userNameKey, user['name'] as String);
+    await SessionStore.writeToken(body['token'] as String);
+    await SessionStore.saveProfile(
+      userId: user['id'].toString(),
+      userName: user['name'].toString(),
+    );
 
     return user;
   }
@@ -179,6 +187,7 @@ class ApiService {
       throw ApiException(
         decoded['error']?.toString() ?? 'Could not reach the hostel server',
         statusCode: response.statusCode,
+        code: decoded['code']?.toString(),
       );
     }
 
@@ -278,16 +287,11 @@ class ApiService {
     return _send('POST', '/students/me/parent-links/$linkId/revoke');
   }
 
-  static Future<String?> userName() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_userNameKey);
-  }
+  static Future<String?> userName() => SessionStore.userName();
 
   static Future<void> logout() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_tokenKey);
-    await prefs.remove(_userIdKey);
-    await prefs.remove(_userNameKey);
+    await SessionStore.clearToken();
+    await SessionStore.clearProfile();
   }
 
   static Map<String, dynamic> _decode(http.Response response) {

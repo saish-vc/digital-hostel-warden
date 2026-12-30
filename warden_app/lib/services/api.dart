@@ -32,6 +32,19 @@ class ApiException implements Exception {
   bool get isConflict => statusCode == 409;
   bool get isRateLimited => statusCode == 429;
 
+  /// Network/timeout failures have no status code; 408/429/5xx also mean the
+  /// request may safely be retried later.
+  bool get isTransientOutage =>
+      statusCode == null ||
+      statusCode == 408 ||
+      statusCode == 429 ||
+      statusCode! >= 500;
+
+  /// Transient for an already-queued event: an expired session (401) must
+  /// preserve the queue until the warden signs in again, while a fresh
+  /// online action surfaces 401 as an auth error instead of queueing it.
+  bool get isTransientGateway => isTransientOutage || statusCode == 401;
+
   @override
   String toString() => message;
 }
@@ -44,10 +57,10 @@ class SessionUser {
   final String role;
 
   factory SessionUser.fromJson(Map<String, dynamic> json) => SessionUser(
-        id: json['id']?.toString() ?? '',
-        name: json['name']?.toString() ?? '',
-        role: json['role']?.toString() ?? '',
-      );
+    id: json['id']?.toString() ?? '',
+    name: json['name']?.toString() ?? '',
+    role: json['role']?.toString() ?? '',
+  );
 
   Map<String, dynamic> toJson() => {'id': id, 'name': name, 'role': role};
 }
@@ -141,7 +154,7 @@ class ApiClient {
       }
     }
 
-    final error = _decodeError(response);
+    final error = _decodeError(response, skipAuthHandler: skipAuthHandler);
     if (response.statusCode == 401 && !skipAuthHandler) {
       onUnauthorized?.call();
     }
@@ -171,7 +184,10 @@ class ApiClient {
     throw _decodeError(response);
   }
 
-  ApiException _decodeError(http.Response response) {
+  ApiException _decodeError(
+    http.Response response, {
+    bool skipAuthHandler = false,
+  }) {
     var message = 'Request failed (${response.statusCode}).';
     String? code;
     int? retryAfter;
@@ -183,6 +199,10 @@ class ApiClient {
           message = raw;
           if (_knownCodes.contains(raw)) code = raw;
         }
+        final rawCode = decoded['code'];
+        if (rawCode is String && rawCode.isNotEmpty) {
+          code = rawCode;
+        }
         final retry = decoded['retryAfter'];
         if (retry is num) retryAfter = retry.toInt();
       }
@@ -190,7 +210,9 @@ class ApiClient {
       // Non-JSON error page; keep the generic message.
     }
     retryAfter ??= int.tryParse(response.headers['retry-after'] ?? '');
-    if (response.statusCode == 401) message = 'Session expired. Sign in again.';
+    if (response.statusCode == 401 && !skipAuthHandler) {
+      message = 'Session expired. Sign in again.';
+    }
     return ApiException(
       message,
       statusCode: response.statusCode,
@@ -224,10 +246,11 @@ class ApiClient {
   }
 
   Future<List<Alert>> fetchAlerts({String? status, int limit = 500}) async {
-    final decoded = await _request('GET', '/alerts', query: {
-      'status': status,
-      'limit': '$limit',
-    });
+    final decoded = await _request(
+      'GET',
+      '/alerts',
+      query: {'status': status, 'limit': '$limit'},
+    );
     if (decoded is! List) {
       throw ApiException('Unexpected alert list from the server.');
     }
@@ -259,14 +282,18 @@ class ApiClient {
     DateTime? to,
     String? studentName,
   }) async {
-    final decoded = await _request('GET', '/alerts/history', query: {
-      'page': '$page',
-      'limit': '$limit',
-      'status': status,
-      'from': from == null ? null : isoUtcOf(from),
-      'to': to == null ? null : isoUtcOf(to),
-      'studentName': studentName?.trim(),
-    });
+    final decoded = await _request(
+      'GET',
+      '/alerts/history',
+      query: {
+        'page': '$page',
+        'limit': '$limit',
+        'status': status,
+        'from': from == null ? null : isoUtcOf(from),
+        'to': to == null ? null : isoUtcOf(to),
+        'studentName': studentName?.trim(),
+      },
+    );
     return ApiPage.fromJson(_map(decoded), HistoryRow.fromJson);
   }
 
@@ -276,14 +303,17 @@ class ApiClient {
     DateTime? to,
     String? studentName,
   }) {
-    return _requestText('/alerts/history.csv', query: {
-      'page': '1',
-      'limit': '100',
-      'status': status,
-      'from': from == null ? null : isoUtcOf(from),
-      'to': to == null ? null : isoUtcOf(to),
-      'studentName': studentName?.trim(),
-    });
+    return _requestText(
+      '/alerts/history.csv',
+      query: {
+        'page': '1',
+        'limit': '100',
+        'status': status,
+        'from': from == null ? null : isoUtcOf(from),
+        'to': to == null ? null : isoUtcOf(to),
+        'studentName': studentName?.trim(),
+      },
+    );
   }
 
   Future<Map<String, dynamic>> escalationStatus(String id) async {
@@ -303,15 +333,19 @@ class ApiClient {
     DateTime? from,
     DateTime? to,
   }) async {
-    final decoded = await _request('GET', '/leaves', query: {
-      'page': '$page',
-      'limit': '$limit',
-      'status': status,
-      'type': type,
-      'studentName': studentName?.trim(),
-      'from': from == null ? null : isoUtcOf(from),
-      'to': to == null ? null : isoUtcOf(to),
-    });
+    final decoded = await _request(
+      'GET',
+      '/leaves',
+      query: {
+        'page': '$page',
+        'limit': '$limit',
+        'status': status,
+        'type': type,
+        'studentName': studentName?.trim(),
+        'from': from == null ? null : isoUtcOf(from),
+        'to': to == null ? null : isoUtcOf(to),
+      },
+    );
     return ApiPage.fromJson(_map(decoded), Leave.fromJson);
   }
 
@@ -335,11 +369,7 @@ class ApiClient {
         .toList(growable: false);
   }
 
-  Future<Leave> reviewLeave(
-    String id,
-    String status, {
-    String? remarks,
-  }) async {
+  Future<Leave> reviewLeave(String id, String status, {String? remarks}) async {
     final decoded = await _request(
       'PATCH',
       '/leaves/$id/review',
@@ -352,25 +382,104 @@ class ApiClient {
     return Leave.fromJson(_map(decoded));
   }
 
-  Future<Leave> gateDeparture(String id, String code) async {
-    final decoded = await _request(
-      'POST',
-      '/leaves/$id/gate-departure',
-      body: {'gatePassCode': code.trim().toUpperCase()},
+  /// Enroll this device at the warden's campus. The secret is returned once
+  /// and must be kept in Android Keystore-backed storage by the caller.
+  Future<Map<String, dynamic>> enrollGateDevice(String label) async {
+    return _map(
+      await _request('POST', '/gate/devices', body: {'label': label.trim()}),
     );
-    return Leave.fromJson(_map(decoded));
   }
 
-  Future<Leave> gateReturn(String id) async {
-    final decoded = await _request('POST', '/leaves/$id/gate-return');
-    return Leave.fromJson(_map(decoded));
+  Future<List<Map<String, dynamic>>> fetchGateDevices() async {
+    final decoded = await _request('GET', '/gate/devices');
+    if (decoded is! List) {
+      throw ApiException('Unexpected gate device list from the server.');
+    }
+    return decoded
+        .whereType<Map>()
+        .map((row) => row.cast<String, dynamic>())
+        .toList(growable: false);
+  }
+
+  Future<void> revokeGateDevice(String deviceId) async {
+    await _request('DELETE', '/gate/devices/$deviceId');
+  }
+
+  Future<Map<String, dynamic>> createGateChallenge(String deviceId) async {
+    return _map(
+      await _request('POST', '/gate/challenge', body: {'deviceId': deviceId}),
+    );
+  }
+
+  Future<Map<String, dynamic>> verifyGateQr({
+    required String token,
+    required String deviceId,
+    required String challengeId,
+    required String signature,
+    required bool identityVerified,
+  }) async {
+    return _map(
+      await _request(
+        'POST',
+        '/gate/verify',
+        body: {
+          'token': token,
+          'deviceId': deviceId,
+          'challengeId': challengeId,
+          'signature': signature,
+          'identityVerified': identityVerified,
+        },
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> manualGateOverride({
+    required String leaveId,
+    required String direction,
+    required String reason,
+    required bool identityVerified,
+    bool offlineFallback = false,
+    String? occurredAt,
+    String? clientEventId,
+  }) async {
+    return _map(
+      await _request(
+        'POST',
+        '/gate/override',
+        body: {
+          'leaveId': leaveId,
+          'direction': direction,
+          'reason': reason.trim(),
+          'identityVerified': identityVerified,
+          'offlineFallback': offlineFallback,
+          'occurredAt': ?occurredAt,
+          'clientEventId': ?clientEventId,
+        },
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> fetchGateAudit({String? leaveId}) async {
+    final decoded = await _request(
+      'GET',
+      '/gate/audit',
+      query: {'leaveId': ?leaveId},
+    );
+    if (decoded is! List) {
+      throw ApiException('Unexpected gate audit list from the server.');
+    }
+    return decoded
+        .whereType<Map>()
+        .map((row) => row.cast<String, dynamic>())
+        .toList(growable: false);
   }
 
   Future<void> registerDeviceToken(String token, String userAgent) async {
-    await _request('POST', '/wardens/fcm-token', body: {
-      'token': token,
-      'userAgent': userAgent,
-    });
+    await _request(
+      'POST',
+      '/wardens/fcm-token',
+      body: {'token': token, 'userAgent': userAgent},
+    );
   }
 
   Future<void> unregisterDeviceToken(String token) async {

@@ -1,17 +1,26 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   fetchActiveLeaves,
   fetchLeaveStats,
   fetchLeaves,
   fetchOverdueLeaves,
-  recordGateDeparture,
-  recordGateReturn,
+  getStoredUser,
+  isTransientGateError,
+  manualGateOverride,
   reviewLeave,
+  type GateVerifyResult,
   type LeaveRequest,
   type LeaveStats,
 } from '../api/client';
 import AppHeader, { type AppView } from '../components/AppHeader';
+import GateCheckModal from '../components/GateCheckModal';
+import ManualOverrideModal from '../components/ManualOverrideModal';
 import { useLeaveSocket } from '../hooks/useLeaveSocket';
+import {
+  mergeOverrideQueueAfterFlush,
+  readOverrideQueue,
+  writeOverrideQueue,
+} from '../lib/gate';
 
 interface LeavesProps {
   userName: string;
@@ -85,8 +94,8 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
   const [overdue, setOverdue] = useState<LeaveRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const wardenId = getStoredUser()?.id ?? '';
 
   // Requests that arrived over the socket while the warden was looking at a
   // tab that cannot show them. Never let a submission go unseen.
@@ -101,9 +110,9 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
   const [decisionBusy, setDecisionBusy] = useState<'APPROVED' | 'REJECTED' | null>(null);
 
   const [gateOpen, setGateOpen] = useState(false);
-  const [gateCode, setGateCode] = useState('');
-  const [gateBusy, setGateBusy] = useState(false);
-  const [gateError, setGateError] = useState<string | null>(null);
+  const [overrideTarget, setOverrideTarget] = useState<LeaveRequest | null>(null);
+  const [pendingOverrides, setPendingOverrides] = useState(0);
+  const flushingOverrides = useRef(false);
 
   const load = useCallback(async (showSpinner = true) => {
     if (showSpinner) setLoading(true);
@@ -146,6 +155,66 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
     }
   }, []);
 
+  const flushOverrides = useCallback(
+    async (announce = false) => {
+      if (flushingOverrides.current) return;
+      const snapshot = readOverrideQueue(wardenId);
+      if (snapshot.length === 0) {
+        setPendingOverrides(0);
+        return;
+      }
+      flushingOverrides.current = true;
+      let synced = 0;
+      let rejected = 0;
+      const settled = new Set<string>();
+      try {
+        for (const event of snapshot) {
+          try {
+            await manualGateOverride({ ...event, offlineFallback: true });
+            settled.add(event.clientEventId);
+            synced += 1;
+          } catch (err) {
+            if (isTransientGateError(err)) {
+              // Network/outage, auth interruption, timeout, rate limit or 5xx:
+              // keep this event and every later snapshot event. The merge
+              // below also preserves events queued during these requests.
+              break;
+            }
+            // A permanent server rejection must not block later queued events.
+            settled.add(event.clientEventId);
+            rejected += 1;
+          }
+        }
+        const remaining = mergeOverrideQueueAfterFlush(
+          snapshot,
+          readOverrideQueue(wardenId),
+          settled,
+        );
+        writeOverrideQueue(wardenId, remaining);
+        setPendingOverrides(remaining.length);
+        if (synced > 0) {
+          setToast({
+            kind: 'success',
+            text: `Synced ${synced} offline gate override${synced === 1 ? '' : 's'}.`,
+          });
+          await load(false);
+          void loadHistory(historyFilter);
+        } else if (announce && rejected === 0 && remaining.length > 0) {
+          setToast({ kind: 'error', text: 'Still offline — overrides remain queued.' });
+        }
+        if (rejected > 0) {
+          setToast({
+            kind: 'error',
+            text: `${rejected} offline override${rejected === 1 ? ' was' : 's were'} rejected by the server and removed from the queue.`,
+          });
+        }
+      } finally {
+        flushingOverrides.current = false;
+      }
+    },
+    [wardenId, load, loadHistory, historyFilter],
+  );
+
   useEffect(() => {
     void load();
   }, [load]);
@@ -153,6 +222,16 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
   useEffect(() => {
     void loadHistory(historyFilter);
   }, [historyFilter, loadHistory]);
+
+  useEffect(() => {
+    setPendingOverrides(readOverrideQueue(wardenId).length);
+    void flushOverrides(false);
+    const onOnline = () => {
+      void flushOverrides(true);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [wardenId, flushOverrides]);
 
   // Live board: the server emits every leave transition to the wardens room.
   useLeaveSocket((event) => {
@@ -183,15 +262,11 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
     if (!decisionTarget) return;
     setDecisionBusy(status);
     try {
-      const updated = await reviewLeave(
-        decisionTarget.id,
-        status,
-        decisionNote.trim() || undefined,
-      );
+      await reviewLeave(decisionTarget.id, status, decisionNote.trim() || undefined);
       showToast(
         'success',
         status === 'APPROVED'
-          ? `Approved ${decisionTarget.student.name} — gate pass ${updated.gatePassCode ?? 'issued'}.`
+          ? `Approved ${decisionTarget.student.name} — a rotating QR gate pass is active on the student's phone.`
           : `Rejected ${decisionTarget.student.name}'s request.`,
       );
       setDecisionTarget(null);
@@ -205,79 +280,42 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
     }
   }
 
-  async function recordReturn(leave: LeaveRequest) {
-    setBusyId(leave.id);
-    try {
-      await recordGateReturn(leave.id);
-      showToast('success', `${leave.student.name} is back in the hostel.`);
-      await load(false);
-      void loadHistory(historyFilter);
-    } catch (err) {
-      showToast('error', err instanceof Error ? err.message : 'Could not record the return');
-    } finally {
-      setBusyId(null);
+  function handleGateAccepted(result: GateVerifyResult) {
+    const leave = result.leave;
+    if (result.purpose === 'EXIT') {
+      showToast(
+        'success',
+        `Departure recorded for ${leave.student.name} (Room ${leave.student.roomNumber}).`,
+      );
+    } else if (result.lateReturn) {
+      showToast(
+        'success',
+        `Return recorded for ${leave.student.name} — flagged as a late return${
+          result.lateReturnMinutes != null ? ` (${result.lateReturnMinutes} min late)` : ''
+        }.`,
+      );
+    } else {
+      showToast('success', `Return recorded for ${leave.student.name}.`);
     }
+    void load(false);
+    void loadHistory(historyFilter);
   }
 
-  function openGateModal(code?: string) {
-    setGateCode(code ?? '');
-    setGateError(null);
-    setGateOpen(true);
-  }
-
-  async function submitGate(event: FormEvent) {
-    event.preventDefault();
-    const code = gateCode.trim().toUpperCase();
-    if (!code) {
-      setGateError('Enter the gate pass code (HG-XXXXXX).');
+  function handleOverrideRecorded(
+    leave: LeaveRequest,
+    result: GateVerifyResult | null,
+    queued: boolean,
+  ) {
+    setOverrideTarget(null);
+    if (queued) {
+      setPendingOverrides(readOverrideQueue(wardenId).length);
+      showToast(
+        'success',
+        `Offline: override for ${leave.student.name} saved in this browser and will sync automatically.`,
+      );
       return;
     }
-
-    setGateBusy(true);
-    setGateError(null);
-    try {
-      // Departure: the pass must be APPROVED.
-      const approvedRows =
-        approved.length > 0 ? approved : (await fetchLeaves({ status: 'APPROVED' })).data;
-      const departing = approvedRows.find(
-        (leave) => (leave.gatePassCode ?? '').toUpperCase() === code,
-      );
-
-      if (departing) {
-        await recordGateDeparture(departing.id, code);
-        showToast(
-          'success',
-          `Departure recorded for ${departing.student.name} (Room ${departing.student.roomNumber}).`,
-        );
-        setGateOpen(false);
-        setGateCode('');
-        await load(false);
-        void loadHistory(historyFilter);
-        return;
-      }
-
-      // Return: the pass may belong to a DEPARTED or OVERDUE leave.
-      const awayRows = [...away, ...overdue];
-      const returning = awayRows.find(
-        (leave) => (leave.gatePassCode ?? '').toUpperCase() === code,
-      );
-
-      if (returning) {
-        await recordGateReturn(returning.id);
-        showToast('success', `Return recorded for ${returning.student.name}.`);
-        setGateOpen(false);
-        setGateCode('');
-        await load(false);
-        void loadHistory(historyFilter);
-        return;
-      }
-
-      setGateError(`No approved or away leave matches ${code}. Check the code and try again.`);
-    } catch (err) {
-      setGateError(err instanceof Error ? err.message : 'Could not verify the gate pass');
-    } finally {
-      setGateBusy(false);
-    }
+    if (result) handleGateAccepted(result);
   }
 
   const rows =
@@ -298,7 +336,7 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
       <AppHeader current="leaves" userName={userName} onNavigate={onNavigate} onLogout={onLogout}>
         <button
           type="button"
-          onClick={() => openGateModal()}
+          onClick={() => setGateOpen(true)}
           className="rounded-lg bg-red-700 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-red-600"
         >
           Gate check
@@ -414,6 +452,25 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
           </div>
         )}
 
+        {pendingOverrides > 0 && (
+          <div
+            role="status"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-700 bg-amber-950/50 px-4 py-3 text-sm text-amber-100"
+          >
+            <p>
+              {pendingOverrides} offline gate override{pendingOverrides === 1 ? '' : 's'} waiting to
+              sync. Keep this browser online so the audit trail uploads.
+            </p>
+            <button
+              type="button"
+              onClick={() => void flushOverrides(true)}
+              className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600"
+            >
+              Sync now
+            </button>
+          </div>
+        )}
+
         {toast && (
           <p
             className={`mb-4 rounded-lg border px-4 py-3 text-sm ${
@@ -483,8 +540,13 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
                       >
                         {leave.status}
                       </span>
-                      {leave.gatePassCode && (
-                        <p className="mt-1 font-mono text-xs text-slate-400">{leave.gatePassCode}</p>
+                      {leave.lateReturn && (
+                        <p className="mt-1 text-xs text-amber-300">
+                          Late return
+                          {leave.lateReturnMinutes != null
+                            ? ` (+${leave.lateReturnMinutes} min)`
+                            : ''}
+                        </p>
                       )}
                       {leave.reviewRemarks && (
                         <p className="mt-1 max-w-[220px] truncate text-xs text-amber-300" title={leave.reviewRemarks}>
@@ -506,24 +568,23 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
                             Review
                           </button>
                         )}
-                        {tab === 'approved' && (
-                          <button
-                            type="button"
-                            onClick={() => openGateModal(leave.gatePassCode ?? '')}
-                            className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-600"
-                          >
-                            Record departure
-                          </button>
-                        )}
-                        {(tab === 'away' || tab === 'overdue') && (
-                          <button
-                            type="button"
-                            disabled={busyId === leave.id}
-                            onClick={() => void recordReturn(leave)}
-                            className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-600 disabled:opacity-50"
-                          >
-                            Record return
-                          </button>
+                        {(tab === 'approved' || tab === 'away' || tab === 'overdue') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setGateOpen(true)}
+                              className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-600"
+                            >
+                              Gate check
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOverrideTarget(leave)}
+                              className="rounded-lg border border-amber-700 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-950/60"
+                            >
+                              {tab === 'approved' ? 'Override exit' : 'Override return'}
+                            </button>
+                          </>
                         )}
                       </div>
                     </td>
@@ -607,56 +668,29 @@ export default function Leaves({ userName, onNavigate, onLogout }: LeavesProps) 
                 onClick={() => void decide('APPROVED')}
                 className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white transition hover:bg-emerald-600 disabled:opacity-50"
               >
-                {decisionBusy === 'APPROVED' ? 'Approving…' : 'Approve & issue pass'}
+                {decisionBusy === 'APPROVED' ? 'Approving…' : 'Approve & notify'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Gate verification */}
       {gateOpen && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={(event) => void submitGate(event)}
-            className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6"
-          >
-            <h2 className="text-lg font-bold text-white">Gate verification</h2>
-            <p className="mt-1 text-sm text-slate-400">
-              Enter the student's HG-XXXXXX gate pass code. An approved pass records departure; a
-              pass already away records the return.
-            </p>
-            <label className="mt-4 block text-sm text-slate-300">
-              <span className="mb-1 block text-xs uppercase tracking-wide text-slate-500">
-                Gate pass code
-              </span>
-              <input
-                autoFocus
-                value={gateCode}
-                onChange={(event) => setGateCode(event.target.value.toUpperCase())}
-                placeholder="HG-1A2B3C"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-lg tracking-widest text-white"
-              />
-            </label>
-            {gateError && <p className="mt-3 text-sm text-red-300">{gateError}</p>}
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setGateOpen(false)}
-                className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
-              >
-                Close
-              </button>
-              <button
-                type="submit"
-                disabled={gateBusy}
-                className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white transition hover:bg-emerald-600 disabled:opacity-50"
-              >
-                {gateBusy ? 'Checking…' : 'Verify & record'}
-              </button>
-            </div>
-          </form>
-        </div>
+        <GateCheckModal
+          onClose={() => setGateOpen(false)}
+          onAccepted={handleGateAccepted}
+        />
+      )}
+
+      {overrideTarget && (
+        <ManualOverrideModal
+          leave={overrideTarget}
+          wardenId={wardenId}
+          onClose={() => setOverrideTarget(null)}
+          onRecorded={(result, queued) =>
+            handleOverrideRecorded(overrideTarget, result, queued)
+          }
+        />
       )}
     </div>
   );

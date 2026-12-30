@@ -318,6 +318,45 @@ describe('per-child reads', () => {
     expect(leaves.body.data[0]).not.toHaveProperty('reason');
   });
 
+  it('forbids a parent from reading the raw leave detail endpoint (IDOR)', async () => {
+    const parent = await createParent();
+    const student = await createStudent();
+    const otherParent = await createParent();
+    const { parentToken } = await inviteAndApprove(parent.id, student.id);
+
+    const leave = await prisma.leaveRequest.create({
+      data: {
+        studentId: student.id,
+        type: 'MEDICAL',
+        reason: 'Private medical reason',
+        destination: 'Clinic',
+        emergencyContact: '+919876543210',
+        departureTime: new Date(Date.now() + 60 * 60 * 1000),
+        expectedReturn: new Date(Date.now() + 3 * 60 * 60 * 1000),
+        status: 'SUBMITTED',
+      },
+    });
+
+    // Even a linked parent must use /parent/children/:id/leaves, which
+    // redacts reason/destination per consent; GET /leaves/:id exposes the raw
+    // row including medicalConditions/emergencyContact/reason.
+    const linked = await request(server.app)
+      .get(`/leaves/${leave.id}`)
+      .set('Authorization', `Bearer ${parentToken}`);
+    expect(linked.status).toBe(403);
+
+    const unlinked = await request(server.app)
+      .get(`/leaves/${leave.id}`)
+      .set('Authorization', `Bearer ${tokenFor({ id: otherParent.id }, 'PARENT')}`);
+    expect(unlinked.status).toBe(403);
+
+    // The student owner still gets the detail.
+    const owner = await request(server.app)
+      .get(`/leaves/${leave.id}`)
+      .set('Authorization', `Bearer ${tokenFor({ id: student.id }, 'STUDENT')}`);
+    expect(owner.status).toBe(200);
+  });
+
   it('audit-logs every guardian read', async () => {
     const parent = await createParent();
     const student = await createStudent();
@@ -342,7 +381,7 @@ describe('per-child reads', () => {
 });
 
 describe('parent socket room', () => {
-  it('delivers a new SOS only to the linked child room', async () => {
+  it('delivers a new SOS only for an actively linked child', async () => {
     const parent = await createParent();
     const linkedChild = await createStudent();
     const otherChild = await createStudent();
@@ -358,8 +397,6 @@ describe('parent socket room', () => {
       parentSocket.once('connected', () => resolve());
       parentSocket.once('connect_error', reject);
     });
-    // The server joins ACTIVE child rooms in a follow-up query after connect.
-    await new Promise((resolve) => setTimeout(resolve, 200));
 
     const received: Array<Record<string, unknown>> = [];
     parentSocket.on('child:alert:new', (payload: Record<string, unknown>) => {
@@ -384,5 +421,52 @@ describe('parent socket room', () => {
       action: 'CREATED',
     });
     expect(JSON.stringify(received[0])).not.toContain(otherChild.id);
+  });
+
+  it('stops delivering socket events immediately after the link is revoked', async () => {
+    const parent = await createParent();
+    const child = await createStudent();
+    const { parentToken, linkId } = await inviteAndApprove(parent.id, child.id);
+
+    const parentSocket: Socket = ioClient(server.url, {
+      auth: { token: signToken({ id: parent.id, role: 'PARENT' }) },
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    await new Promise<void>((resolve, reject) => {
+      parentSocket.once('connected', () => resolve());
+      parentSocket.once('connect_error', reject);
+    });
+
+    const received: Array<Record<string, unknown>> = [];
+    parentSocket.on('child:alert:new', (payload: Record<string, unknown>) => {
+      received.push(payload);
+    });
+
+    // Link is ACTIVE: first SOS arrives on the already-connected socket.
+    const first = await request(server.app)
+      .post('/alerts')
+      .set('Authorization', `Bearer ${tokenFor({ id: child.id }, 'STUDENT')}`)
+      .send({ type: 'MEDICAL' });
+    expect(first.status).toBe(201);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(received).toHaveLength(1);
+
+    const revoke = await request(server.app)
+      .post(`/parent/links/${linkId}/revoke`)
+      .set('Authorization', `Bearer ${parentToken}`);
+    expect(revoke.status).toBe(200);
+
+    // Same socket, still connected: a second SOS must NOT reach it.
+    const second = await request(server.app)
+      .post('/alerts')
+      .set('Authorization', `Bearer ${tokenFor({ id: child.id }, 'STUDENT')}`)
+      .send({ type: 'MEDICAL' });
+    expect(second.status).toBe(201);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    parentSocket.close();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ resourceId: first.body.id });
   });
 });

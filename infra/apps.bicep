@@ -60,13 +60,22 @@ param extraCorsOrigins string = ''
 @minValue(1000)
 param escalationDelayMs int = 60000
 
-@description('Minimum API replicas.')
+@description('Minimum API replicas. Production defaults to two so a single replica restart does not cause an outage.')
 @minValue(0)
-param apiMinReplicas int = 1
+param apiMinReplicas int = environment == 'prod' ? 2 : 1
 
 @description('Maximum API replicas.')
 @minValue(1)
 param apiMaxReplicas int = 10
+
+@description('Optional existing Azure Monitor action group resource ID notified by container restart and API 5xx alerts.')
+param alertActionGroupId string = ''
+
+@description('Allow the destructive /loadtest/cleanup endpoint in production. Keep false except for disposable demo deployments that run the k6 SOS smoke test.')
+param allowLoadtestCleanup bool = false
+
+@description('Deploy the API and worker Container Apps. The pipeline deploys with false first, runs the migration job, then redeploys with true so schema changes land before new code starts.')
+param deployWorkloads bool = true
 
 // -----------------------------------------------------------------------------
 // Naming
@@ -94,11 +103,30 @@ var identityMap = {
 // -----------------------------------------------------------------------------
 // Key Vault references (resolved at revision creation time)
 // -----------------------------------------------------------------------------
-var appSecrets = [
+// Least privilege: each container only references the secrets its process
+// actually consumes. No worker or migration job receives the JWT signing key
+// or other unrelated application secrets.
+var firebaseSecret = firebaseEnabled
+  ? [{ name: 'firebase-service-account-b64', keyVaultUrl: '${kvBase}secrets/firebase-service-account-b64', identity: managedIdentityId }]
+  : []
+
+var apiSecrets = concat([
   { name: 'database-url', keyVaultUrl: '${kvBase}secrets/database-url', identity: managedIdentityId }
   { name: 'direct-database-url', keyVaultUrl: '${kvBase}secrets/direct-database-url', identity: managedIdentityId }
   { name: 'redis-url', keyVaultUrl: '${kvBase}secrets/redis-url', identity: managedIdentityId }
   { name: 'jwt-secret', keyVaultUrl: '${kvBase}secrets/jwt-secret', identity: managedIdentityId }
+  { name: 'gate-device-key', keyVaultUrl: '${kvBase}secrets/gate-device-key', identity: managedIdentityId }
+  { name: 'metrics-token', keyVaultUrl: '${kvBase}secrets/metrics-token', identity: managedIdentityId }
+  { name: 'twilio-account-sid', keyVaultUrl: '${kvBase}secrets/twilio-account-sid', identity: managedIdentityId }
+  { name: 'twilio-auth-token', keyVaultUrl: '${kvBase}secrets/twilio-auth-token', identity: managedIdentityId }
+  { name: 'twilio-from-number', keyVaultUrl: '${kvBase}secrets/twilio-from-number', identity: managedIdentityId }
+  { name: 'warden-oncall-phone', keyVaultUrl: '${kvBase}secrets/warden-oncall-phone', identity: managedIdentityId }
+], firebaseSecret)
+
+var escalationWorkerSecrets = [
+  { name: 'database-url', keyVaultUrl: '${kvBase}secrets/database-url', identity: managedIdentityId }
+  { name: 'direct-database-url', keyVaultUrl: '${kvBase}secrets/direct-database-url', identity: managedIdentityId }
+  { name: 'redis-url', keyVaultUrl: '${kvBase}secrets/redis-url', identity: managedIdentityId }
   { name: 'metrics-token', keyVaultUrl: '${kvBase}secrets/metrics-token', identity: managedIdentityId }
   { name: 'twilio-account-sid', keyVaultUrl: '${kvBase}secrets/twilio-account-sid', identity: managedIdentityId }
   { name: 'twilio-auth-token', keyVaultUrl: '${kvBase}secrets/twilio-auth-token', identity: managedIdentityId }
@@ -106,11 +134,17 @@ var appSecrets = [
   { name: 'warden-oncall-phone', keyVaultUrl: '${kvBase}secrets/warden-oncall-phone', identity: managedIdentityId }
 ]
 
-var firebaseSecret = firebaseEnabled
-  ? [{ name: 'firebase-service-account-b64', keyVaultUrl: '${kvBase}secrets/firebase-service-account-b64', identity: managedIdentityId }]
-  : []
+var leaveWorkerSecrets = concat([
+  { name: 'database-url', keyVaultUrl: '${kvBase}secrets/database-url', identity: managedIdentityId }
+  { name: 'direct-database-url', keyVaultUrl: '${kvBase}secrets/direct-database-url', identity: managedIdentityId }
+  { name: 'redis-url', keyVaultUrl: '${kvBase}secrets/redis-url', identity: managedIdentityId }
+  { name: 'metrics-token', keyVaultUrl: '${kvBase}secrets/metrics-token', identity: managedIdentityId }
+], firebaseSecret)
 
-var allSecrets = concat(appSecrets, firebaseSecret)
+var migrateSecrets = [
+  { name: 'database-url', keyVaultUrl: '${kvBase}secrets/database-url', identity: managedIdentityId }
+  { name: 'direct-database-url', keyVaultUrl: '${kvBase}secrets/direct-database-url', identity: managedIdentityId }
+]
 
 var firebaseEnv = firebaseEnabled
   ? [{ name: 'FIREBASE_SERVICE_ACCOUNT_B64', secretRef: 'firebase-service-account-b64' }]
@@ -127,7 +161,9 @@ var apiEnv = concat([
   { name: 'REDIS_URL', secretRef: 'redis-url' }
   { name: 'JWT_SECRET', secretRef: 'jwt-secret' }
   { name: 'JWT_EXPIRES_IN', value: '7d' }
+  { name: 'GATE_DEVICE_KEY', secretRef: 'gate-device-key' }
   { name: 'METRICS_TOKEN', secretRef: 'metrics-token' }
+  { name: 'ALLOW_LOADTEST_CLEANUP', value: string(allowLoadtestCleanup) }
   { name: 'CORS_ORIGIN', value: corsOrigins }
   { name: 'DASHBOARD_URL', value: staticOrigin }
   // Azure ingress terminates TLS and forwards X-Forwarded-Proto; letting the
@@ -157,25 +193,27 @@ var escalationWorkerEnv = [
   { name: 'TWILIO_FROM_NUMBER', secretRef: 'twilio-from-number' }
   { name: 'WARDEN_ONCALL_PHONE', secretRef: 'warden-oncall-phone' }
   { name: 'SMS_PROVIDER', value: 'twilio' }
+  { name: 'DASHBOARD_URL', value: staticOrigin }
   { name: 'WORKER_METRICS_PORT', value: '4001' }
   { name: 'INTERNAL_API_URL', value: apiBaseUrl }
   { name: 'LOG_LEVEL', value: 'info' }
 ]
 
-var leaveWorkerEnv = [
+var leaveWorkerEnv = concat([
   { name: 'NODE_ENV', value: 'production' }
   { name: 'DATABASE_URL', secretRef: 'database-url' }
   { name: 'DIRECT_DATABASE_URL', secretRef: 'direct-database-url' }
   { name: 'REDIS_URL', secretRef: 'redis-url' }
   { name: 'METRICS_TOKEN', secretRef: 'metrics-token' }
+  { name: 'DASHBOARD_URL', value: staticOrigin }
   { name: 'LEAVE_WORKER_METRICS_PORT', value: '4002' }
   { name: 'LOG_LEVEL', value: 'info' }
-]
+], firebaseEnv)
 
 // -----------------------------------------------------------------------------
 // API Container App
 // -----------------------------------------------------------------------------
-resource api 'Microsoft.App/containerApps@2024-03-01' = {
+resource api 'Microsoft.App/containerApps@2024-03-01' = if (deployWorkloads) {
   name: apiName
   location: location
   tags: {
@@ -212,7 +250,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           identity: managedIdentityId
         }
       ]
-      secrets: allSecrets
+      secrets: apiSecrets
     }
     template: {
       revisionSuffix: toLower(imageTag)
@@ -281,7 +319,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
 // -----------------------------------------------------------------------------
 // Escalation worker (single replica: BullMQ owns the queue lock)
 // -----------------------------------------------------------------------------
-resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
+resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = if (deployWorkloads) {
   name: workerName
   location: location
   tags: {
@@ -310,7 +348,7 @@ resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
           identity: managedIdentityId
         }
       ]
-      secrets: allSecrets
+      secrets: escalationWorkerSecrets
     }
     template: {
       revisionSuffix: toLower(imageTag)
@@ -362,7 +400,7 @@ resource escalationWorker 'Microsoft.App/containerApps@2024-03-01' = {
 // -----------------------------------------------------------------------------
 // Leave-overdue worker (single replica)
 // -----------------------------------------------------------------------------
-resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = {
+resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = if (deployWorkloads) {
   name: leaveWorkerName
   location: location
   tags: {
@@ -389,7 +427,7 @@ resource leaveWorker 'Microsoft.App/containerApps@2024-03-01' = {
           identity: managedIdentityId
         }
       ]
-      secrets: allSecrets
+      secrets: leaveWorkerSecrets
     }
     template: {
       revisionSuffix: toLower(imageTag)
@@ -469,7 +507,7 @@ resource migrateJob 'Microsoft.App/jobs@2024-03-01' = {
           identity: managedIdentityId
         }
       ]
-      secrets: allSecrets
+      secrets: migrateSecrets
     }
     template: {
       containers: [
@@ -497,16 +535,24 @@ resource migrateJob 'Microsoft.App/jobs@2024-03-01' = {
 }
 
 // -----------------------------------------------------------------------------
-// Azure Monitor alerts (container restarts)
+// Azure Monitor alerts (container restarts + API 5xx responses)
 // -----------------------------------------------------------------------------
 var monitoredApps = [
-  { key: 'api', id: api.id, name: apiName }
-  { key: 'worker', id: escalationWorker.id, name: workerName }
-  { key: 'leave', id: leaveWorker.id, name: leaveWorkerName }
+  { key: 'api', id: resourceId('Microsoft.App/containerApps', apiName), name: apiName }
+  { key: 'worker', id: resourceId('Microsoft.App/containerApps', workerName), name: workerName }
+  { key: 'leave', id: resourceId('Microsoft.App/containerApps', leaveWorkerName), name: leaveWorkerName }
 ]
 
+var alertActions = empty(alertActionGroupId)
+  ? []
+  : [
+      {
+        actionGroupId: alertActionGroupId
+      }
+    ]
+
 resource containerRestartAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [
-  for app in monitoredApps: {
+  for app in monitoredApps: if (deployWorkloads) {
     name: '${app.name}-restarts'
     location: 'global'
     tags: {
@@ -521,6 +567,7 @@ resource containerRestartAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [
       scopes: [
         app.id
       ]
+      actions: alertActions
       evaluationFrequency: 'PT5M'
       windowSize: 'PT5M'
       criteria: {
@@ -541,12 +588,56 @@ resource containerRestartAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [
   }
 ]
 
+resource api5xxAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = if (deployWorkloads) {
+  name: '${apiName}-5xx'
+  location: 'global'
+  tags: {
+    project: 'HostelGuard'
+    environment: environment
+    managedBy: 'Bicep'
+  }
+  properties: {
+    description: 'Alert when the HostelGuard API returns 5xx responses (aggregated over 5 minutes).'
+    severity: 1
+    enabled: true
+    scopes: [
+      resourceId('Microsoft.App/containerApps', apiName)
+    ]
+    actions: alertActions
+    evaluationFrequency: 'PT5M'
+    windowSize: 'PT5M'
+    criteria: {
+      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+      allOf: [
+        {
+          name: 'Requests5xx'
+          metricName: 'Requests'
+          metricNamespace: 'Microsoft.App/containerApps'
+          operator: 'GreaterThan'
+          threshold: 5
+          timeAggregation: 'Total'
+          criterionType: 'StaticThresholdCriterion'
+          dimensions: [
+            {
+              name: 'statusCodeCategory'
+              operator: 'Include'
+              values: [
+                '5xx'
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Outputs
 // -----------------------------------------------------------------------------
-output apiAppName string = api.name
+output apiAppName string = apiName
 output apiBaseUrl string = apiBaseUrl
-output workerAppName string = escalationWorker.name
-output leaveWorkerAppName string = leaveWorker.name
-output migrationJobName string = migrateJob.name
+output workerAppName string = workerName
+output leaveWorkerAppName string = leaveWorkerName
+output migrationJobName string = migrateJobName
 output staticWebsiteUrl string = staticOrigin

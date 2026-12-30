@@ -184,6 +184,25 @@ describe('POST /leaves — student creates a request', () => {
     expect(response.body.error).toMatch(/reason must be 3-500/);
   });
 
+  it('rejects non-string and oversized emergencyContact with 400', async () => {
+    const student = await createStudent();
+    const token = tokenFor(student, 'STUDENT');
+
+    const nonString = await submitLeave(token, {
+      emergencyContact: { phone: '+919876543210' },
+    });
+    expect(nonString.status).toBe(400);
+    expect(nonString.body.error).toMatch(/emergencyContact must be a string/);
+
+    const tooLong = await submitLeave(token, {
+      emergencyContact: '9'.repeat(101),
+    });
+    expect(tooLong.status).toBe(400);
+    expect(tooLong.body.error).toMatch(/emergencyContact must be 100 characters or fewer/);
+
+    expect(await prisma.leaveRequest.count()).toBe(0);
+  });
+
   it('forbids a warden from filing a leave as a student (403)', async () => {
     const warden = await createWarden();
 
@@ -270,7 +289,7 @@ describe('GET /leaves/my + cancellation', () => {
 });
 
 describe('warden review', () => {
-  it('approves with a gate pass and stamps the reviewer', async () => {
+  it('approves without issuing a legacy static pass code', async () => {
     const student = await createStudent();
     const warden = await createWarden();
     const created = await submitLeave(tokenFor(student, 'STUDENT'));
@@ -279,7 +298,10 @@ describe('warden review', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.status).toBe('APPROVED');
-    expect(response.body.gatePassCode).toMatch(/^HG-[0-9A-F]{6}$/);
+    // Only rotating hgpass://v1/... tokens from GET /leaves/:id/pass can be
+    // verified; the old static HG-XXXXXX code no longer authorizes a gate.
+    expect(response.body.gatePassCode).toBeNull();
+    expect(response.body.gatePassQr).toBeNull();
     expect(response.body.reviewedBy).toBe(warden.id);
     expect(response.body.reviewedAt).not.toBeNull();
   });
@@ -346,6 +368,109 @@ describe('warden review', () => {
     );
 
     expect(response.status).toBe(404);
+  });
+
+  it('lets exactly one side win a concurrent review/cancel race', async () => {
+    const student = await createStudent();
+    const warden = await createWarden();
+    const created = await submitLeave(tokenFor(student, 'STUDENT'));
+
+    const [reviewResponse, cancelResponse] = await Promise.all([
+      review(tokenFor(warden, 'WARDEN'), created.body.id, 'approve'),
+      request(server.app)
+        .delete(`/leaves/${created.body.id}`)
+        .set('Authorization', bearer(tokenFor(student, 'STUDENT'))),
+    ]);
+
+    const statuses = [reviewResponse.status, cancelResponse.status].sort();
+    expect(statuses).toEqual([200, 409]);
+
+    const stored = await prisma.leaveRequest.findUniqueOrThrow({ where: { id: created.body.id } });
+    expect(['APPROVED', 'CANCELLED']).toContain(stored.status);
+    if (reviewResponse.status === 200) {
+      expect(stored.status).toBe('APPROVED');
+    } else {
+      expect(stored.status).toBe('CANCELLED');
+    }
+  });
+});
+
+describe('POST /leaves/:id/emergency — off-campus SOS', () => {
+  it('rejects SOS on inactive leave statuses with 409', async () => {
+    const student = await createStudent();
+    const token = tokenFor(student, 'STUDENT');
+    const created = await submitLeave(token);
+
+    // SUBMITTED is not an active leave.
+    const submitted = await request(server.app)
+      .post(`/leaves/${created.body.id}/emergency`)
+      .set('Authorization', bearer(token))
+      .send({});
+    expect(submitted.status).toBe(409);
+
+    await prisma.leaveRequest.update({
+      where: { id: created.body.id },
+      data: { status: 'RETURNED' },
+    });
+    const returned = await request(server.app)
+      .post(`/leaves/${created.body.id}/emergency`)
+      .set('Authorization', bearer(token))
+      .send({});
+    expect(returned.status).toBe(409);
+
+    expect(await prisma.emergencyAlert.count()).toBe(0);
+  });
+
+  it('rejects malformed coordinates and locationAccuracy with 400', async () => {
+    const student = await createStudent();
+    const token = tokenFor(student, 'STUDENT');
+    const created = await submitLeave(token);
+    await prisma.leaveRequest.update({
+      where: { id: created.body.id },
+      data: { status: 'APPROVED' },
+    });
+
+    const cases: Array<Record<string, unknown>> = [
+      { latitude: 12.9 },
+      { latitude: 91, longitude: 12 },
+      { latitude: '12.9', longitude: '77.5' },
+      { latitude: 12.9, longitude: 181 },
+      { latitude: 12.9, longitude: 77.5, locationAccuracy: -1 },
+      { latitude: 12.9, longitude: 77.5, locationAccuracy: 'five' },
+    ];
+    for (const body of cases) {
+      const response = await request(server.app)
+        .post(`/leaves/${created.body.id}/emergency`)
+        .set('Authorization', bearer(token))
+        .send(body);
+      expect(response.status).toBe(400);
+    }
+
+    expect(await prisma.emergencyAlert.count()).toBe(0);
+  });
+
+  it('creates an off-campus alert for an active leave with valid coordinates', async () => {
+    const student = await createStudent();
+    const token = tokenFor(student, 'STUDENT');
+    const created = await submitLeave(token);
+    await prisma.leaveRequest.update({
+      where: { id: created.body.id },
+      data: { status: 'DEPARTED' },
+    });
+
+    const response = await request(server.app)
+      .post(`/leaves/${created.body.id}/emergency`)
+      .set('Authorization', bearer(token))
+      .send({ latitude: 12.9716, longitude: 77.5946, locationAccuracy: 8.5 });
+
+    expect(response.status).toBe(201);
+    expect(response.body.alert).toMatchObject({
+      type: 'OFF_CAMPUS_LEAVE:DAY_OUTING',
+      latitude: 12.9716,
+      longitude: 77.5946,
+      locationAccuracy: 8.5,
+      status: 'PENDING',
+    });
   });
 });
 

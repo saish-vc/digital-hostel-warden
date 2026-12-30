@@ -17,9 +17,9 @@
 //
 // Deploy:
 //   az deployment group create -g <rg> -f infra/core.bicep \
-//     -p postgresAdminPassword=... jwtSecret=... metricsToken=... \
-//        twilioAccountSid=... twilioAuthToken=... twilioFromNumber=... \
-//        wardenOncallPhone=...
+//     -p postgresAdminPassword=... jwtSecret=... gateDeviceKey=... \
+//        metricsToken=... twilioAccountSid=... twilioAuthToken=... \
+//        twilioFromNumber=... wardenOncallPhone=...
 // =============================================================================
 
 targetScope = 'resourceGroup'
@@ -50,6 +50,11 @@ param jwtSecret string
 @minLength(16)
 param metricsToken string
 
+@description('Dedicated AES-256-GCM key/passphrase (32+ chars) for encrypted enrolled gate-device secrets.')
+@secure()
+@minLength(32)
+param gateDeviceKey string
+
 @description('Twilio Account SID.')
 @secure()
 param twilioAccountSid string
@@ -73,21 +78,21 @@ param firebaseServiceAccountB64 string = ''
 @description('Optional object ID of the deployment principal. When set, it receives Key Vault Secrets Officer on the new vault.')
 param deployerObjectId string = ''
 
-@description('Azure Cache for Redis SKU name. Dev may use Basic; production defaults to Premium for persistence and VNet/private endpoint support.')
+@description('When true, isolates PostgreSQL, Redis, Key Vault, and ACR behind Private Endpoints with a VNet-integrated Container Apps environment and disables public network access for the data stores. Production defaults to true; set false only for a disposable dev deployment.')
+param privateNetworking bool = environment == 'prod'
+
+@description('Azure Container Registry SKU. Private endpoints require Premium, so privateNetworking always deploys Premium regardless of this value.')
 @allowed(['Basic', 'Standard', 'Premium'])
-param redisSkuName string = environment == 'prod' ? 'Premium' : 'Basic'
+param acrSkuName string = (environment == 'prod' || privateNetworking) ? 'Premium' : 'Basic'
 
-@description('Azure Cache for Redis SKU family (C for Basic/Standard, P for Premium).')
-@allowed(['C', 'P'])
-param redisSkuFamily string = redisSkuName == 'Premium' ? 'P' : 'C'
+@description('Azure Cache for Redis SKU name. Private networking requires Premium, so privateNetworking always deploys Premium regardless of this value.')
+@allowed(['Basic', 'Standard', 'Premium'])
+param redisSkuName string = (environment == 'prod' || privateNetworking) ? 'Premium' : 'Basic'
 
-@description('Azure Cache for Redis SKU capacity (0-6 for C family, 1-5 for P family).')
+@description('Azure Cache for Redis SKU capacity (0-6 for C family, 1-5 for P family). Values are clamped to the selected SKU family minimums.')
 @minValue(0)
 @maxValue(6)
-param redisSkuCapacity int = redisSkuName == 'Premium' ? 1 : 0
-
-@description('When true, isolates PostgreSQL and Redis behind Private Endpoints with a VNet-integrated Container Apps environment and disables public network access.')
-param privateNetworking bool = false
+param redisSkuCapacity int = (environment == 'prod' || privateNetworking) ? 1 : 0
 
 @description('PostgreSQL backup retention in days (7-35; production defaults to 35).')
 @minValue(7)
@@ -127,9 +132,16 @@ var tags = {
 var logAnalyticsName = 'hostelguard-logs-${suffix}'
 var containerEnvName = 'hostelguard-env-${suffix}'
 var acrName = 'hostelguardacr${suffix}'
+var resolvedAcrSkuName = privateNetworking ? 'Premium' : acrSkuName
 var postgresName = 'hostelguard-pg-${suffix}'
 var redisName = 'hostelguard-redis-${suffix}'
+var resolvedRedisSkuName = privateNetworking ? 'Premium' : redisSkuName
+var resolvedRedisSkuFamily = resolvedRedisSkuName == 'Premium' ? 'P' : 'C'
+var resolvedRedisSkuCapacity = resolvedRedisSkuName == 'Premium'
+  ? max(redisSkuCapacity, 1)
+  : resolvedRedisSkuName == 'Basic' ? min(redisSkuCapacity, 1) : redisSkuCapacity
 var storageName = 'hostelguard${suffix}'
+var redisBackupStorageName = 'hgr${suffix}'
 var keyVaultName = 'hg-kv-${suffix}'
 var identityName = 'hostelguard-id-${suffix}'
 var vnetName = 'hostelguard-vnet-${suffix}'
@@ -222,10 +234,72 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
   location: location
   tags: tags
   sku: {
-    name: 'Basic'
+    name: resolvedAcrSkuName
   }
   properties: {
     adminUserEnabled: false
+  }
+}
+
+// Container Apps pull images through the ACR private endpoint inside the
+// VNet. ACR keeps public network access enabled because `az acr build` runs
+// on the GitHub-hosted runner outside the VNet; restrict that endpoint with
+// ACR firewall rules / dedicated build agents before a stricter launch.
+resource acrPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = if (privateNetworking) {
+  name: 'privatelink.azurecr.io'
+  location: 'global'
+  tags: tags
+}
+
+resource acrPrivateDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = if (privateNetworking) {
+  parent: acrPrivateDnsZone
+  name: '${vnetName}-acr-link'
+  location: 'global'
+  properties: {
+    virtualNetwork: {
+      id: vnet.id
+    }
+    registrationEnabled: false
+  }
+}
+
+resource acrPrivateEndpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = if (privateNetworking) {
+  name: '${acrName}-pe'
+  location: location
+  tags: tags
+  dependsOn: [
+    vnet
+  ]
+  properties: {
+    subnet: {
+      id: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, 'private-endpoints')
+    }
+    privateLinkServiceConnections: [
+      {
+        name: '${acrName}-plsc'
+        properties: {
+          privateLinkServiceId: acr.id
+          groupIds: [
+            'registry'
+          ]
+        }
+      }
+    ]
+  }
+}
+
+resource acrPrivateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-01-01' = if (privateNetworking) {
+  parent: acrPrivateEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [
+      {
+        name: 'privatelink-acr'
+        properties: {
+          privateDnsZoneId: acrPrivateDnsZone.id
+        }
+      }
+    ]
   }
 }
 
@@ -339,25 +413,61 @@ resource postgresPrivateDnsZoneGroup 'Microsoft.Network/privateEndpoints/private
 }
 
 // -----------------------------------------------------------------------------
-// Azure Cache for Redis (TLS only, no eviction for BullMQ)
+// Azure Cache for Redis (TLS only, no eviction for BullMQ, Premium RDB)
 // -----------------------------------------------------------------------------
+// Premium Redis persists RDB snapshots to a dedicated storage account so a
+// cache restart does not drop BullMQ escalation jobs. The backup account is
+// separate from the static website account because Azure Cache for Redis
+// RDB backup authenticates with the storage account key, while the public
+// static account disables shared-key access entirely.
+resource redisBackupStorage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
+  name: redisBackupStorageName
+  location: location
+  tags: union(tags, {
+    purpose: 'redis-rdb-backup'
+  })
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: true
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+var redisBackupConnectionString = 'DefaultEndpointsProtocol=https;AccountName=${redisBackupStorageName};AccountKey=${redisBackupStorage.listKeys().keys[0].value};EndpointSuffix=core.windows.net'
+
 resource redis 'Microsoft.Cache/redis@2024-03-01' = {
   name: redisName
   location: location
   tags: tags
   properties: {
     sku: {
-      name: redisSkuName
-      family: redisSkuFamily
-      capacity: redisSkuCapacity
+      name: resolvedRedisSkuName
+      family: resolvedRedisSkuFamily
+      capacity: resolvedRedisSkuCapacity
     }
     enableNonSslPort: false
     minimumTlsVersion: '1.2'
     publicNetworkAccess: privateNetworking ? 'Disabled' : 'Enabled'
     redisVersion: '6'
-    redisConfiguration: {
-      'maxmemory-policy': 'noeviction'
-    }
+    redisConfiguration: union(
+      {
+        'maxmemory-policy': 'noeviction'
+      },
+      resolvedRedisSkuName == 'Premium'
+        ? {
+            'rdb-backup-enabled': 'true'
+            'rdb-backup-frequency': '60'
+            'rdb-backup-max-snapshot-count': '1'
+            'rdb-storage-connection-string': redisBackupConnectionString
+          }
+        : {}
+    )
   }
 }
 
@@ -437,6 +547,9 @@ resource storage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
     // blob container anonymous access; disabling allowBlobPublicAccess
     // guarantees no other container on this account can be made public.
     allowBlobPublicAccess: false
+    // Deployment uploads use Entra ID (--auth-mode login) with Storage Blob
+    // Data Contributor; no shared account keys are needed or allowed.
+    allowSharedKeyAccess: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
   }
@@ -478,12 +591,79 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     }
     enableRbacAuthorization: true
     enableSoftDelete: true
-    softDeleteRetentionInDays: 7
-    publicNetworkAccess: 'Enabled'
+    // Must be set at creation time and is irreversible for the vault. Keep the
+    // full 90-day window so a bad rotation/deletion can be recovered.
+    enablePurgeProtection: true
+    softDeleteRetentionInDays: 90
+    // With private networking, disable public data-plane access entirely;
+    // Container Apps reach Key Vault through the private endpoint. ARM
+    // template secret deployments use the control plane and are unaffected
+    // by publicNetworkAccess/networkAcls, so CI can still write secrets. When
+    // private networking is off, leave the public data plane open because
+    // Container Apps secretRefs do not originate from a fixed allow-list on a
+    // non-VNet environment; access still requires Entra ID + RBAC.
+    publicNetworkAccess: privateNetworking ? 'Disabled' : 'Enabled'
     networkAcls: {
-      defaultAction: 'Allow'
+      defaultAction: privateNetworking ? 'Deny' : 'Allow'
       bypass: 'AzureServices'
+      ipRules: []
     }
+  }
+}
+
+resource keyVaultPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = if (privateNetworking) {
+  name: 'privatelink.vaultcore.azure.net'
+  location: 'global'
+  tags: tags
+}
+
+resource keyVaultPrivateDnsVnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = if (privateNetworking) {
+  parent: keyVaultPrivateDnsZone
+  name: '${vnetName}-kv-link'
+  location: 'global'
+  properties: {
+    virtualNetwork: {
+      id: vnet.id
+    }
+    registrationEnabled: false
+  }
+}
+
+resource keyVaultPrivateEndpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = if (privateNetworking) {
+  name: '${keyVaultName}-pe'
+  location: location
+  tags: tags
+  dependsOn: [
+    vnet
+  ]
+  properties: {
+    subnet: {
+      id: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, 'private-endpoints')
+    }
+    privateLinkServiceConnections: [
+      {
+        name: '${keyVaultName}-plsc'
+        properties: {
+          privateLinkServiceId: keyVault.id
+          groupIds: ['vault']
+        }
+      }
+    ]
+  }
+}
+
+resource keyVaultPrivateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-01-01' = if (privateNetworking) {
+  parent: keyVaultPrivateEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [
+      {
+        name: 'privatelink-vaultcore'
+        properties: {
+          privateDnsZoneId: keyVaultPrivateDnsZone.id
+        }
+      }
+    ]
   }
 }
 
@@ -520,6 +700,14 @@ resource secretJwt 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   name: 'jwt-secret'
   properties: {
     value: jwtSecret
+  }
+}
+
+resource secretGateDeviceKey 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'gate-device-key'
+  properties: {
+    value: gateDeviceKey
   }
 }
 
@@ -585,6 +773,7 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 var keyVaultSecretsOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
+var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 
 resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(acr.id, identity.id, acrPullRoleId)
@@ -614,6 +803,18 @@ resource deployerSecretsOfficerRole 'Microsoft.Authorization/roleAssignments@202
   scope: keyVault
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsOfficerRoleId)
+    principalId: deployerObjectId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The deployer uploads static bundles with --auth-mode login; data-plane
+// permission is required even with Contributor/User Access Administrator.
+resource deployerStorageBlobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployerObjectId)) {
+  name: guid(storage.id, deployerObjectId, storageBlobDataContributorRoleId)
+  scope: storage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributorRoleId)
     principalId: deployerObjectId
     principalType: 'ServicePrincipal'
   }

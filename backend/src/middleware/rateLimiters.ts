@@ -1,6 +1,6 @@
 import type { Redis } from 'ioredis';
 import type { Socket } from 'socket.io';
-import type { Request, Response } from 'express';
+import type { Response } from 'express';
 import rateLimit, { ipKeyGenerator, Options } from 'express-rate-limit';
 import { RedisStore, type RedisReply } from 'rate-limit-redis';
 import { logger } from '../config/logger';
@@ -46,6 +46,19 @@ import { createFailFastConnection } from '../config/redis';
 /** Master switch. Refuses only the literal '0' (production default = ON). */
 export function isRateLimitingEnabled(): boolean {
   return process.env.RATE_LIMIT_ENABLED !== '0';
+}
+
+/**
+ * Per-warden budget for the online QR scan path (challenge + verify share one
+ * bucket, so a scan costs two requests). `0` disables only this limiter.
+ * Read per request so tests/operators can tune without rebuilding.
+ */
+export function gateQrRateLimitPerMinute(): number {
+  const raw = process.env.GATE_QR_RATE_LIMIT_PER_MINUTE;
+  if (raw === undefined || raw.trim() === '') return 120;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 120;
+  return Math.min(10_000, Math.max(0, Math.floor(parsed)));
 }
 
 let limiterRedis: Redis | null = null;
@@ -226,7 +239,30 @@ export const globalLimiter = rateLimit({
 });
 
 /**
- * Socket.IO handshake limiter — >10 sockets / minute / IP -> rejected
+ * Online QR challenge/verify limiter - configurable requests / 60s / WARDEN.
+ * Mounted after authenticate+requireRole on /gate/challenge and /gate/verify
+ * only. Manual override stays outside this bucket so a trip can never block
+ * the audited return fallback. Shares the same fail-open Redis store.
+ */
+export const gateQrLimiter = rateLimit({
+  ...baseOptions(60_000, 120, 'rl:gate-qr'),
+  limit: () => gateQrRateLimitPerMinute() || 120,
+  keyGenerator: (req) =>
+    req.user?.id ?? ipKeyGenerator(req.ip ?? '127.0.0.1'),
+  skip: () =>
+    !isRateLimitingEnabled() || gateQrRateLimitPerMinute() === 0,
+  handler: (_req, res) => {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      error: 'Too many gate scans. Wait a minute or use the audited manual override.',
+      code: 'rate_limited',
+      retryAfter: 60,
+    });
+  },
+});
+
+/**
+ * Socket.IO handshake limiter - >10 sockets / minute / IP -> rejected
  * before the connect middleware chain continues ("too many connections").
  *
  * In-memory (Map), NOT Redis, on purpose: handshakes are per-instance

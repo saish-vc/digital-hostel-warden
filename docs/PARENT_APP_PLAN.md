@@ -235,8 +235,10 @@ If not found → `404` (do not reveal existence).
 
 ### Socket.IO
 - Socket handshake verifies the JWT and requires `role === 'PARENT'`.
-- On connect, join `parent:<parentId>` and, for each ACTIVE link,
-  `child:<studentId>`.
+- On connect, join only the guardian's own `parent:<parentId>` room.
+- Events are emitted to the `parent:<id>` rooms of guardians whose link is
+  ACTIVE at notify time, so revoking a link stops delivery on an
+  already-connected socket immediately (no reconnect required).
 - Events (server → parent):
   - `child:alert:new`
   - `child:alert:updated` (ACKNOWLEDGED / RESOLVED / escalated)
@@ -357,7 +359,9 @@ the bundle.
   shaping (no PII).
 - **Integration (Supertest + test DB):** register/verify/login, invite/approve,
   IDOR matrix (parent A vs child B), revoke, audit rows.
-- **Socket:** parent joins only own child rooms; cross-child events never arrive.
+- **Socket:** parent joins only its own `parent:<id>` room; server fans out
+  only to ACTIVE links, so cross-child events never arrive and revocation
+  takes effect immediately on connected sockets.
 - **Push:** token registration/pruning; one push per transition.
 - **Load (k6):** parent reads + reconnect storm; p95 gate.
 - **Manual:** real Android device, airplane-mode/offline, push permission denied,
@@ -412,7 +416,7 @@ where the code made a concrete choice the plan left open.
 | Feature flag | `backend/src/config/features.ts` — `isParentAppEnabled()` (`PARENT_APP_ENABLED`; on in dev/test, off in prod) |
 | Parent auth | `backend/src/services/parent-auth.service.ts` — HMAC-SHA256 OTP, 10-min TTL, 5 attempts, 60-s resend cooldown |
 | Status model | `backend/src/services/parent-status.service.ts` — `ACTIVE_SOS > OVERDUE > AWAY > SAFE` |
-| Notify | `backend/src/services/parent-notify.service.ts` — socket `child:<id>` + data-only FCM, quiet hours, dead-token pruning |
+| Notify | `backend/src/services/parent-notify.service.ts` — socket `parent:<id>` rooms resolved from ACTIVE links + data-only FCM, quiet hours, dead-token pruning |
 | Guardian API | `backend/src/routes/parent.routes.ts` |
 | Student consent API | `backend/src/routes/student.routes.ts` |
 

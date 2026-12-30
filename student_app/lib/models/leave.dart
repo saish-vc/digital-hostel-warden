@@ -57,8 +57,10 @@ class LeaveRequest {
     return DateTime.tryParse(value)?.toLocal();
   }
 
-  /// Approved or away: a gate pass exists and is worth showing.
-  bool get hasActivePass => status == 'APPROVED' || status == 'DEPARTED';
+  /// Approved or away (including an overdue return): a rotating pass exists.
+  /// OVERDUE must still show the pass so a late return never gets locked out.
+  bool get hasActivePass =>
+      status == 'APPROVED' || status == 'DEPARTED' || status == 'OVERDUE';
 
   /// Only an unreviewed request can be withdrawn.
   bool get canCancel => status == 'SUBMITTED';

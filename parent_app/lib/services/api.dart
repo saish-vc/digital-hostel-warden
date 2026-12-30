@@ -2,10 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config.dart';
 import '../models/child.dart';
+import 'session_store.dart';
 
 class ApiException implements Exception {
   ApiException(this.message, {this.statusCode, this.retryAfterSeconds});
@@ -22,9 +22,6 @@ class ApiException implements Exception {
 /// the same `_send` path so the bearer token, timeout and `{ error }`
 /// contract are handled in exactly one place.
 class ApiService {
-  static const _tokenKey = 'token';
-  static const _userIdKey = 'userId';
-  static const _userNameKey = 'userName';
   static const _requestTimeout = Duration(seconds: 15);
 
   static Future<http.Response> _run(Future<http.Response> Function() call) async {
@@ -43,15 +40,9 @@ class ApiService {
     }
   }
 
-  static Future<String?> get token async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_tokenKey);
-  }
+  static Future<String?> get token => SessionStore.readToken();
 
-  static Future<String?> userName() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_userNameKey);
-  }
+  static Future<String?> userName() => SessionStore.userName();
 
   static Future<bool> hasSession() async {
     final value = await token;
@@ -60,10 +51,11 @@ class ApiService {
 
   static Future<void> _storeSession(Map<String, dynamic> body) async {
     final user = Map<String, dynamic>.from(body['user'] as Map);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_tokenKey, body['token'] as String);
-    await prefs.setString(_userIdKey, user['id']?.toString() ?? '');
-    await prefs.setString(_userNameKey, user['name']?.toString() ?? '');
+    await SessionStore.writeToken(body['token'] as String);
+    await SessionStore.saveProfile(
+      userId: user['id']?.toString() ?? '',
+      userName: user['name']?.toString() ?? '',
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -200,10 +192,8 @@ class ApiService {
   }
 
   static Future<void> logout() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_tokenKey);
-    await prefs.remove(_userIdKey);
-    await prefs.remove(_userNameKey);
+    await SessionStore.clearToken();
+    await SessionStore.clearProfile();
   }
 
   // -------------------------------------------------------------------------

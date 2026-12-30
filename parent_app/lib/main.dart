@@ -1,11 +1,20 @@
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'config.dart';
 import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 import 'services/api.dart';
 
 void main() {
+  if (kReleaseMode &&
+      (!AppConfig.hasApiBase || !AppConfig.apiBase.startsWith('https://'))) {
+    throw StateError(
+      'Release builds must pass --dart-define=API_BASE_URL=https://<host> '
+      '(cleartext traffic is blocked).',
+    );
+  }
   runApp(const ParentApp());
 }
 

@@ -8,9 +8,9 @@ import { getIO } from '../sockets';
  * Guardian fan-out for alert/leave state transitions.
  *
  * Two independent channels, both best-effort:
- *  1. Socket.IO -> the `child:<studentId>` room. Parent sockets join exactly
- *     the child rooms of their ACTIVE links (see src/app.ts), so a revoked
- *     link stops receiving events on reconnect without a token change.
+ *  1. Socket.IO -> each ACTIVE guardian's own `parent:<parentId>` room. The
+ *     active link is re-read on every event, so revoking a link stops socket
+ *     delivery immediately without waiting for the socket to reconnect.
  *  2. FCM -> ParentDeviceToken rows, DATA-ONLY and PII-free. The device builds
  *     the notification copy locally, so a push never carries a child's name,
  *     room, location or a warden's identity.
@@ -244,10 +244,12 @@ async function runNotifyGuardians(event: GuardianEvent): Promise<void> {
     return;
   }
 
-  // One emit to the child room. Parent sockets for EVERY active guardian of
-  // this child already joined it, so this is a single delivery per socket.
+  // Emit to the guardian rooms of the ACTIVE links resolved above. A revoked
+  // link is absent from `links` on the very next event, so its sockets stop
+  // receiving even though they remain connected.
+  const parentRooms = [...new Set(links.map((link) => `parent:${link.parent.id}`))];
   try {
-    getIO().to(`child:${event.studentId}`).emit(eventName(event), {
+    getIO().to(parentRooms).emit(eventName(event), {
       childId: event.studentId,
       resourceId: event.resourceId,
       type: event.kind,

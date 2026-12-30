@@ -21,6 +21,28 @@ export interface StudentOverrides {
   emergencyContact?: string;
   medicalConditions?: string | null;
   passwordHash?: string;
+  blockId?: string | null;
+}
+
+/** Organization -> Campus -> Block chain used by campus-bound gate devices. */
+export async function createCampusBlock(name = 'Test Campus'): Promise<{
+  organizationId: string;
+  campusId: string;
+  blockId: string;
+}> {
+  const organization = await prisma.organization.create({
+    data: {
+      name: `${name} Org ${randomUUID()}`,
+      slug: `org-${randomUUID()}`,
+    },
+  });
+  const campus = await prisma.campus.create({
+    data: { organizationId: organization.id, name },
+  });
+  const block = await prisma.block.create({
+    data: { campusId: campus.id, name: 'A' },
+  });
+  return { organizationId: organization.id, campusId: campus.id, blockId: block.id };
 }
 
 export async function createStudent(overrides: StudentOverrides = {}) {
@@ -35,6 +57,7 @@ export async function createStudent(overrides: StudentOverrides = {}) {
       roomNumber: overrides.roomNumber ?? 'B-201',
       emergencyContact: overrides.emergencyContact ?? '+919876543210',
       medicalConditions: overrides.medicalConditions ?? null,
+      ...(overrides.blockId ? { blockId: overrides.blockId } : {}),
     },
   });
 }
@@ -44,6 +67,7 @@ export interface WardenOverrides {
   email?: string;
   hostelBlock?: string;
   passwordHash?: string;
+  blockId?: string | null;
 }
 
 export async function createWarden(overrides: WardenOverrides = {}) {
@@ -56,6 +80,7 @@ export async function createWarden(overrides: WardenOverrides = {}) {
       email: overrides.email ?? `warden.${randomUUID()}@test.hostel`,
       passwordHash,
       hostelBlock: overrides.hostelBlock ?? 'A',
+      ...(overrides.blockId ? { blockId: overrides.blockId } : {}),
     },
   });
 }

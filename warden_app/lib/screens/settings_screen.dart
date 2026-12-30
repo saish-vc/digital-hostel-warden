@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../config.dart';
+import '../services/api.dart';
 import '../services/device_service.dart';
 import '../services/formatting.dart';
+import '../services/gate_device_store.dart';
 import '../services/notifications.dart';
 import '../services/push.dart';
 import '../services/reliability.dart';
@@ -25,6 +27,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _refreshing = false;
   bool _onDuty = false;
   bool _secureScreen = false;
+  final TextEditingController _gateLabelController =
+      TextEditingController(text: 'Gate phone');
+  GateDeviceCredentials? _gateDevice;
+  int _pendingOverrides = 0;
+  bool _gateBusy = false;
 
   @override
   void initState() {
@@ -32,6 +39,124 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _notificationsEnabled = NotificationService.areNotificationsEnabled();
     Reliability.refreshBattery();
     _loadDevicePrefs();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadGateState());
+  }
+
+  @override
+  void dispose() {
+    _gateLabelController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadGateState() async {
+    if (!mounted) return;
+    final leaves = AppScope.read(context).leaves;
+    final device = await leaves.currentGateDevice();
+    final pending = await leaves.pendingOverrideCount();
+    if (!mounted) return;
+    setState(() {
+      _gateDevice = device;
+      _pendingOverrides = pending;
+    });
+  }
+
+  Future<void> _enrollGateDevice() async {
+    if (_gateBusy) return;
+    final leaves = AppScope.read(context).leaves;
+    final label = _gateLabelController.text.trim().isEmpty
+        ? 'Gate phone'
+        : _gateLabelController.text.trim();
+    setState(() => _gateBusy = true);
+    try {
+      final device = await leaves.enrollGateDevice(label);
+      if (!mounted) return;
+      setState(() {
+        _gateDevice = device;
+        _gateBusy = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'This phone is enrolled as a campus gate device. The signing key is kept in secure storage.',
+          ),
+        ),
+      );
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _gateBusy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message), backgroundColor: AppColors.pending),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _gateBusy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not enroll this phone. Check the connection and try again.'),
+          backgroundColor: AppColors.pending,
+        ),
+      );
+    }
+  }
+
+  Future<void> _resetGateDevice() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reset gate device?'),
+        content: const Text(
+          'This revokes the phone\'s enrollment on the server and deletes the '
+          'signing key from this phone. Gate checks on this phone stop working '
+          'until it is enrolled again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.pending),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Reset device'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final leaves = AppScope.read(context).leaves;
+    setState(() => _gateBusy = true);
+    try {
+      await leaves.resetGateDevice();
+      if (!mounted) return;
+      setState(() {
+        _gateDevice = null;
+        _gateBusy = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gate device reset.')),
+      );
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _gateBusy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message), backgroundColor: AppColors.pending),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _gateBusy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not reset the gate device.'),
+          backgroundColor: AppColors.pending,
+        ),
+      );
+    }
+  }
+
+  Future<void> _syncOverrides() async {
+    final leaves = AppScope.read(context).leaves;
+    await leaves.syncPendingOverrides();
+    await _loadGateState();
   }
 
   Future<void> _loadDevicePrefs() async {
@@ -85,6 +210,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final app = AppScope.read(context);
     setState(() => _refreshing = true);
     await app.reloadAll();
+    await _loadGateState();
     if (!mounted) return;
     setState(() => _refreshing = false);
     ScaffoldMessenger.of(context).showSnackBar(
@@ -368,6 +494,113 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 14),
           _Section(
+            title: 'GATE DEVICE',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _StatusRow(
+                  label: 'Enrollment',
+                  value: _gateDevice == null
+                      ? 'Not enrolled'
+                      : 'Enrolled · ${_gateDevice!.label}',
+                  ok: _gateDevice != null,
+                ),
+                if (_gateDevice != null) ...[
+                  _StatusRow(
+                    label: 'Device ID',
+                    value: _shortId(_gateDevice!.deviceId),
+                    ok: true,
+                    wrap: true,
+                  ),
+                  _StatusRow(
+                    label: 'Campus',
+                    value: _shortId(_gateDevice!.campusId),
+                    ok: true,
+                    wrap: true,
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'The HMAC signing key was shown once at enrollment and is '
+                    'stored in Android secure storage. It never leaves the phone.',
+                    style: TextStyle(color: AppColors.faint, fontSize: 11),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _gateBusy ? null : _resetGateDevice,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.pending,
+                        side: BorderSide(
+                          color: AppColors.pending.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      icon: const Icon(Icons.link_off, size: 18),
+                      label: Text(
+                        _gateBusy ? 'Working…' : 'Reset gate device',
+                      ),
+                    ),
+                  ),
+                ] else ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Enroll this phone to scan students\' rotating QR passes at '
+                    'the gate. The device is bound to your campus and signs a '
+                    'single-use challenge for every scan.',
+                    style: TextStyle(color: AppColors.faint, fontSize: 11),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _gateLabelController,
+                    maxLength: 80,
+                    decoration: const InputDecoration(
+                      labelText: 'Device label',
+                      hintText: 'Main gate phone 1',
+                      prefixIcon: Icon(Icons.phone_android),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _gateBusy ? null : _enrollGateDevice,
+                      icon: _gateBusy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.verified_user_outlined, size: 18),
+                      label: Text(
+                        _gateBusy ? 'Enrolling…' : 'Enroll this phone',
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                _StatusRow(
+                  label: 'Offline overrides',
+                  value: _pendingOverrides == 0
+                      ? 'None pending'
+                      : '$_pendingOverrides pending',
+                  ok: _pendingOverrides == 0,
+                ),
+                if (_pendingOverrides > 0) ...[
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _syncOverrides,
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                      label: const Text('Sync offline overrides now'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          _Section(
             title: 'CONNECTION',
             child: Column(
               children: [
@@ -480,6 +713,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
   }
+}
+
+String _shortId(String value) {
+  if (value.length <= 8) return value;
+  return '${value.substring(0, 8)}…';
 }
 
 class _Section extends StatelessWidget {

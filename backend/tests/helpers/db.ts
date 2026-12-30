@@ -12,7 +12,7 @@ import { flushTestRedis } from './redisCleanup';
  */
 
 const TABLES =
-  '"EmergencyAlert", "DeviceToken", "ParentAuditLog", "ParentDeviceToken", "ConsentRecord", "ParentInvite", "ParentStudentLink", "Parent", "Student", "Warden"';
+  '"GateVerificationAudit", "GatePassToken", "GateChallenge", "GateDevice", "EmergencyAlert", "DeviceToken", "ParentAuditLog", "ParentDeviceToken", "ConsentRecord", "ParentInvite", "ParentStudentLink", "Parent", "Student", "Warden"';
 
 export async function truncateAllTables(): Promise<void> {
   await prisma.$executeRawUnsafe(

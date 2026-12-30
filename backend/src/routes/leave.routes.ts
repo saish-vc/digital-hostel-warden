@@ -1,18 +1,21 @@
-import crypto from 'node:crypto';
 import { Router, Request, Response } from 'express';
 import { prisma } from '../config/prisma';
 import { logger } from '../config/logger';
 import {
   leaveRequestsTotal,
-  leaveOverdueTotal,
   leaveCurrentlyAway,
   alertsCreatedTotal,
 } from '../config/metrics';
 import { authenticate, requireRole } from '../middleware/auth';
+import { sosLimiter } from '../middleware/rateLimiters';
 import { getIO } from '../sockets';
 import { enqueueEscalation } from '../queues/escalation.queue';
 import { sendAlertPush } from '../services/push.service';
 import { notifyGuardians } from '../services/parent-notify.service';
+import {
+  GateServiceError,
+  issueGatePass,
+} from '../services/gate-verification.service';
 
 const router = Router();
 
@@ -73,8 +76,29 @@ router.post(
       return;
     }
 
-    const reasonText = String(reason).trim();
-    const destinationText = String(destination).trim();
+    if (typeof reason !== 'string' || typeof destination !== 'string') {
+      res.status(400).json({ error: 'reason and destination must be strings' });
+      return;
+    }
+
+    if (
+      emergencyContact !== undefined &&
+      emergencyContact !== null &&
+      typeof emergencyContact !== 'string'
+    ) {
+      res.status(400).json({ error: 'emergencyContact must be a string' });
+      return;
+    }
+
+    const emergencyContactText =
+      typeof emergencyContact === 'string' ? emergencyContact.trim() : '';
+    if (emergencyContactText.length > 100) {
+      res.status(400).json({ error: 'emergencyContact must be 100 characters or fewer' });
+      return;
+    }
+
+    const reasonText = reason.trim();
+    const destinationText = destination.trim();
 
     if (reasonText.length < 3 || reasonText.length > 500) {
       res.status(400).json({ error: 'reason must be 3-500 characters' });
@@ -112,7 +136,7 @@ router.post(
         select: { emergencyContact: true },
       });
 
-      const contact = emergencyContact?.trim() || student?.emergencyContact || 'Not provided';
+      const contact = emergencyContactText || student?.emergencyContact || 'Not provided';
 
       const leave = await prisma.leaveRequest.create({
         data: {
@@ -285,7 +309,7 @@ router.get(
 );
 
 // ---------------------------------------------------------------------------
-// 6. GET /leaves/:id/pass — Student gets their active gate pass QR & code
+// 6. GET /leaves/:id/pass — Student gets a fresh rotating gate-pass QR token
 // ---------------------------------------------------------------------------
 router.get(
   '/:id/pass',
@@ -296,45 +320,24 @@ router.get(
     const id = param(req, 'id');
 
     try {
-      const leave = await prisma.leaveRequest.findUnique({
-        where: { id },
-        include: {
-          student: { select: studentSelect },
-        },
-      });
-
-      if (!leave) {
-        res.status(404).json({ error: 'Leave request not found' });
-        return;
-      }
-
-      if (leave.studentId !== studentId) {
-        res.status(403).json({ error: 'Forbidden: access denied to this leave pass' });
-        return;
-      }
-
-      if (!['APPROVED', 'DEPARTED'].includes(leave.status)) {
-        res.status(400).json({
-          error: `Gate pass not active for status: ${leave.status}. Must be APPROVED or DEPARTED.`,
-        });
-        return;
-      }
-
+      const pass = await issueGatePass(studentId, id);
+      // Rotating tokens and pass metadata must never be cached by a shared
+      // browser or an intermediary proxy.
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      // Legacy static field names stay null in this response on purpose:
+      // only `passToken` (rotating hgpass://v1/...) can be verified at a gate.
       res.json({
-        passId: leave.id,
-        gatePassCode: leave.gatePassCode,
-        gatePassQr: leave.gatePassQr,
-        status: leave.status,
-        type: leave.type,
-        destination: leave.destination,
-        studentName: leave.student.name,
-        studentRoom: leave.student.roomNumber,
-        departureTime: leave.departureTime,
-        expectedReturn: leave.expectedReturn,
-        actualDeparture: leave.actualDeparture,
+        ...pass,
+        gatePassCode: null,
+        gatePassQr: null,
       });
     } catch (error) {
-      logger.error({ err: error, id }, '[leave] failed to fetch gate pass');
+      if (error instanceof GateServiceError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      logger.error({ err: error, id }, '[leave] failed to issue gate pass');
       res.status(500).json({ error: 'Could not fetch gate pass' });
     }
   },
@@ -346,6 +349,7 @@ router.get(
 router.get(
   '/:id',
   authenticate,
+  requireRole('STUDENT', 'WARDEN'),
   async (req: Request, res: Response): Promise<void> => {
     const id = param(req, 'id');
     const user = req.user!;
@@ -407,10 +411,28 @@ async function cancelOwnLeave(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const updated = await prisma.leaveRequest.update({
-      where: { id },
+    // Conditional transition: a concurrent warden decision (or double cancel)
+    // must not be overwritten by a stale read.
+    const claimed = await prisma.leaveRequest.updateMany({
+      where: { id, studentId, status: 'SUBMITTED' },
       data: { status: 'CANCELLED' },
     });
+    if (claimed.count === 0) {
+      const latest = await prisma.leaveRequest.findUnique({
+        where: { id },
+        select: { status: true },
+      });
+      if (!latest) {
+        res.status(404).json({ error: 'Leave request not found' });
+        return;
+      }
+      res.status(409).json({
+        error: `Cannot cancel leave in ${latest.status} status. Only SUBMITTED leaves can be cancelled.`,
+      });
+      return;
+    }
+
+    const updated = await prisma.leaveRequest.findUniqueOrThrow({ where: { id } });
 
     try {
       const io = getIO();
@@ -483,30 +505,40 @@ async function applyReview(
       return;
     }
 
-    let gatePassCode: string | undefined = undefined;
-    let gatePassQr: string | undefined = undefined;
-
-    if (decision === 'APPROVED') {
-      // Generate a 6-char hex unique gate pass code
-      gatePassCode = `HG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      gatePassQr = JSON.stringify({
-        passId: id,
-        code: gatePassCode,
-        studentId: current.studentId,
-        type: current.type,
-        exp: current.expectedReturn.toISOString(),
-      });
-    }
-
-    const updated = await prisma.leaveRequest.update({
-      where: { id },
+    // Conditional transition: only one decision (or cancel) can win a
+    // SUBMITTED row; the loser gets a 409 instead of overwriting it.
+    const reviewedAt = new Date();
+    const result = await prisma.leaveRequest.updateMany({
+      where: { id, status: 'SUBMITTED' },
       data: {
         status: decision,
         reviewedBy: wardenId,
-        reviewedAt: new Date(),
+        reviewedAt,
         reviewRemarks: note && note.length > 0 ? note : null,
-        ...(gatePassCode ? { gatePassCode, gatePassQr } : {}),
+        // Static pass codes/QR payloads are legacy and never authorize a gate.
+        // Real passes are short-lived rotating tokens from GET /leaves/:id/pass.
+        ...(decision === 'APPROVED'
+          ? { gatePassCode: null, gatePassQr: null }
+          : {}),
       },
+    });
+    if (result.count === 0) {
+      const latest = await prisma.leaveRequest.findUnique({
+        where: { id },
+        select: { status: true },
+      });
+      if (!latest) {
+        res.status(404).json({ error: 'Leave request not found' });
+        return;
+      }
+      res.status(409).json({
+        error: `Invalid transition from ${latest.status} to ${decision}. Only SUBMITTED requests can be reviewed.`,
+      });
+      return;
+    }
+
+    const updated = await prisma.leaveRequest.findUniqueOrThrow({
+      where: { id },
       include: {
         student: { select: studentSelect },
         reviewer: { select: wardenSelect },
@@ -572,150 +604,84 @@ router.patch(
 );
 
 // ---------------------------------------------------------------------------
-// 10. POST /leaves/:id/gate-departure — Record gate exit
+// 10/11. Legacy gate transition routes are permanently retired.
+//   POST /leaves/:id/gate-departure
+//   POST /leaves/:id/gate-return
+//
+// The old static `gatePassCode`/`gatePassQr` pair is forgeable and copyable.
+// Gate movement is now only recorded through POST /gate/verify (rotating QR +
+// enrolled device signature) or POST /gate/override (audited manual fallback).
+// Keeping 410 here ensures no stale client can bypass QR verification.
 // ---------------------------------------------------------------------------
+function legacyGateRouteRetired(_req: Request, res: Response): void {
+  res.status(410).json({
+    error: 'Static gate pass codes no longer authorize movement. Use the QR gate check or an audited manual override.',
+    code: 'qr_verification_required',
+  });
+}
+
 router.post(
   '/:id/gate-departure',
   authenticate,
   requireRole('WARDEN'),
-  async (req: Request, res: Response): Promise<void> => {
-    const wardenId = req.user!.id;
-    const id = param(req, 'id');
-    const { gatePassCode } = req.body ?? {};
-
-    try {
-      const leave = await prisma.leaveRequest.findUnique({ where: { id } });
-      if (!leave) {
-        res.status(404).json({ error: 'Leave request not found' });
-        return;
-      }
-
-      if (leave.status !== 'APPROVED') {
-        res.status(409).json({
-          error: `Cannot record gate departure for leave in ${leave.status} status. Must be APPROVED.`,
-        });
-        return;
-      }
-
-      if (gatePassCode && leave.gatePassCode && leave.gatePassCode !== String(gatePassCode).trim().toUpperCase()) {
-        res.status(400).json({ error: 'Invalid gate pass code' });
-        return;
-      }
-
-      const updated = await prisma.leaveRequest.update({
-        where: { id },
-        data: {
-          status: 'DEPARTED',
-          actualDeparture: new Date(),
-          departedGateBy: wardenId,
-        },
-        include: {
-          student: { select: studentSelect },
-        },
-      });
-
-      leaveCurrentlyAway.inc();
-
-      try {
-        const io = getIO();
-        io.to('wardens').emit('leave:departed', updated);
-        io.to(`student:${leave.studentId}`).emit('leave:departed', updated);
-      } catch (ioErr) {
-        logger.warn({ err: ioErr }, '[socket] could not emit leave:departed');
-      }
-
-      notifyGuardians({
-        kind: 'LEAVE',
-        action: 'DEPARTED',
-        studentId: leave.studentId,
-        resourceId: id,
-        status: updated.status,
-      });
-
-      logger.info({ leaveId: id, wardenId }, '[leave] gate departure recorded');
-      res.json(updated);
-    } catch (error) {
-      logger.error({ err: error, id }, '[leave] failed to record gate departure');
-      res.status(500).json({ error: 'Could not record gate departure' });
-    }
-  },
+  legacyGateRouteRetired,
 );
 
-// ---------------------------------------------------------------------------
-// 11. POST /leaves/:id/gate-return — Record gate re-entry
-// ---------------------------------------------------------------------------
 router.post(
   '/:id/gate-return',
   authenticate,
   requireRole('WARDEN'),
-  async (req: Request, res: Response): Promise<void> => {
-    const wardenId = req.user!.id;
-    const id = param(req, 'id');
-
-    try {
-      const leave = await prisma.leaveRequest.findUnique({ where: { id } });
-      if (!leave) {
-        res.status(404).json({ error: 'Leave request not found' });
-        return;
-      }
-
-      if (leave.status !== 'DEPARTED' && leave.status !== 'OVERDUE') {
-        res.status(409).json({
-          error: `Cannot record gate return for leave in ${leave.status} status. Must be DEPARTED or OVERDUE.`,
-        });
-        return;
-      }
-
-      const updated = await prisma.leaveRequest.update({
-        where: { id },
-        data: {
-          status: 'RETURNED',
-          actualReturn: new Date(),
-          returnedGateBy: wardenId,
-        },
-        include: {
-          student: { select: studentSelect },
-        },
-      });
-
-      leaveCurrentlyAway.dec();
-
-      try {
-        const io = getIO();
-        io.to('wardens').emit('leave:returned', updated);
-        io.to(`student:${leave.studentId}`).emit('leave:returned', updated);
-      } catch (ioErr) {
-        logger.warn({ err: ioErr }, '[socket] could not emit leave:returned');
-      }
-
-      notifyGuardians({
-        kind: 'LEAVE',
-        action: 'RETURNED',
-        studentId: leave.studentId,
-        resourceId: id,
-        status: updated.status,
-      });
-
-      logger.info({ leaveId: id, wardenId }, '[leave] gate return recorded');
-      res.json(updated);
-    } catch (error) {
-      logger.error({ err: error, id }, '[leave] failed to record gate return');
-      res.status(500).json({ error: 'Could not record gate return' });
-    }
-  },
+  legacyGateRouteRetired,
 );
 
 // ---------------------------------------------------------------------------
 // 12. POST /leaves/:id/emergency — Student SOS while on off-campus leave
 // ---------------------------------------------------------------------------
+const ACTIVE_LEAVE_STATUSES = new Set(['APPROVED', 'DEPARTED', 'OVERDUE']);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 router.post(
   '/:id/emergency',
   authenticate,
   requireRole('STUDENT'),
+  sosLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const studentId = req.user!.id;
     const id = param(req, 'id');
     const { latitude, longitude, locationAccuracy } = req.body ?? {};
+
+    const hasLatitude = latitude !== undefined && latitude !== null;
+    const hasLongitude = longitude !== undefined && longitude !== null;
+
+    if (hasLatitude !== hasLongitude) {
+      res.status(400).json({ error: 'latitude and longitude must be provided together' });
+      return;
+    }
+    if (
+      hasLatitude &&
+      (!isFiniteNumber(latitude) || latitude < -90 || latitude > 90)
+    ) {
+      res.status(400).json({ error: 'latitude must be a number between -90 and 90' });
+      return;
+    }
+    if (
+      hasLongitude &&
+      (!isFiniteNumber(longitude) || longitude < -180 || longitude > 180)
+    ) {
+      res.status(400).json({ error: 'longitude must be a number between -180 and 180' });
+      return;
+    }
+    if (
+      locationAccuracy !== undefined &&
+      locationAccuracy !== null &&
+      (!isFiniteNumber(locationAccuracy) || locationAccuracy < 0)
+    ) {
+      res.status(400).json({ error: 'locationAccuracy must be a non-negative number' });
+      return;
+    }
 
     try {
       const leave = await prisma.leaveRequest.findUnique({
@@ -744,15 +710,27 @@ router.post(
         return;
       }
 
+      // An off-campus SOS only makes sense while the leave is actually active.
+      // Rejected/cancelled/returned/submitted leaves must not spawn alert and
+      // escalation-SMS traffic (POST /leaves/:id/emergency is sosLimiter-guarded
+      // but should still be semantically bounded).
+      if (!ACTIVE_LEAVE_STATUSES.has(leave.status)) {
+        res.status(409).json({
+          error: `Leave request is not active (status: ${leave.status})`,
+        });
+        return;
+      }
+
       // Create an EmergencyAlert marked with off-campus context
       const alert = await prisma.emergencyAlert.create({
         data: {
           studentId,
           organizationId: leave.student.block?.campus.organizationId ?? null,
           type: `OFF_CAMPUS_LEAVE:${leave.type}`,
-          latitude: typeof latitude === 'number' ? latitude : null,
-          longitude: typeof longitude === 'number' ? longitude : null,
-          locationAccuracy: typeof locationAccuracy === 'number' ? locationAccuracy : null,
+          latitude: hasLatitude ? (latitude as number) : null,
+          longitude: hasLongitude ? (longitude as number) : null,
+          locationAccuracy:
+            hasLatitude && isFiniteNumber(locationAccuracy) ? locationAccuracy : null,
           status: 'PENDING',
         },
         include: {
@@ -833,7 +811,9 @@ router.get(
       to,
     } = req.query;
 
-    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    // Bounded offset: a huge ?page= would overflow Prisma's Int skip (500)
+    // or force a pathological OFFSET scan.
+    const pageNum = Math.min(10_000, Math.max(1, parseInt(String(page), 10) || 1));
     const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 

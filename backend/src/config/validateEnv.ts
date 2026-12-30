@@ -17,6 +17,7 @@ export interface GuardOptions {
   jwt?: boolean;
   metrics?: boolean;
   sms?: boolean;
+  gate?: boolean;
 }
 
 export function productionEnvProblems(
@@ -48,6 +49,14 @@ export function productionEnvProblems(
   if (options.metrics !== false) {
     if (!env.METRICS_TOKEN || env.METRICS_TOKEN.includes(PLACEHOLDER)) {
       problems.push('METRICS_TOKEN is missing or still contains CHANGE-ME');
+    }
+  }
+
+  if (options.gate !== false) {
+    if (!env.GATE_DEVICE_KEY || env.GATE_DEVICE_KEY.includes(PLACEHOLDER)) {
+      problems.push('GATE_DEVICE_KEY is missing or still contains CHANGE-ME');
+    } else if (env.GATE_DEVICE_KEY.trim().length < 32) {
+      problems.push('GATE_DEVICE_KEY must be at least 32 characters');
     }
   }
 

@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/leave.dart';
 import '../services/formatting.dart';
@@ -8,6 +7,7 @@ import '../state/leaves_controller.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/indicators.dart';
+import 'gate_scanner_screen.dart';
 import 'leave_detail_sheet.dart';
 
 enum _DeskTab { pending, approved, away, overdue, history }
@@ -23,30 +23,8 @@ class _LeaveDeskScreenState extends State<LeaveDeskScreen> {
   _DeskTab _tab = _DeskTab.pending;
 
   Future<void> _openGateCheck() async {
-    final app = AppScope.read(context);
-    final code = await showDialog<String>(
-      context: context,
-      builder: (_) => const _GateCheckDialog(),
-    );
-    if (code == null || !mounted) return;
-    final outcome = await app.leaves.gateCheck(code);
-    if (!mounted) return;
-    final leave = outcome.leave;
-    final message = switch (outcome.kind) {
-      GateOutcomeKind.departed =>
-        'Departure recorded for ${leave?.student.name ?? 'student'}'
-            '${leave == null ? '' : ' (Room ${leave.student.roomNumber})'}.',
-      GateOutcomeKind.returned =>
-        'Return recorded for ${leave?.student.name ?? 'student'}.',
-      GateOutcomeKind.notFound => outcome.message ?? 'Pass code not found.',
-      GateOutcomeKind.error => outcome.message ?? 'Gate check failed.',
-    };
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor:
-            outcome.isSuccess ? AppColors.surfaceHigh : AppColors.pending,
-      ),
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const GateScannerScreen()),
     );
   }
 
@@ -131,6 +109,10 @@ class _LeaveDeskScreenState extends State<LeaveDeskScreen> {
                     message: controller.error!,
                     onRetry: () => controller.loadAll(),
                   ),
+                ],
+                if (controller.pendingOverrides > 0) ...[
+                  const SizedBox(height: 10),
+                  _PendingOverridesBanner(controller: controller),
                 ],
                 const SizedBox(height: 12),
                 _TabStrip(
@@ -511,11 +493,11 @@ class _LeaveCard extends StatelessWidget {
                           ? AppColors.pending
                           : AppColors.muted,
                     ),
-                  if ((leave.gatePassCode ?? '').isNotEmpty)
-                    Tag(
-                      text: leave.gatePassCode!,
-                      icon: Icons.confirmation_number_outlined,
-                      color: AppColors.resolved,
+                  if (leave.lateReturn)
+                    const Tag(
+                      text: 'Late return',
+                      icon: Icons.timer_off_outlined,
+                      color: AppColors.acknowledged,
                     ),
                 ],
               ),
@@ -527,70 +509,44 @@ class _LeaveCard extends StatelessWidget {
   }
 }
 
-class _GateCheckDialog extends StatefulWidget {
-  const _GateCheckDialog();
+class _PendingOverridesBanner extends StatelessWidget {
+  const _PendingOverridesBanner({required this.controller});
 
-  @override
-  State<_GateCheckDialog> createState() => _GateCheckDialogState();
-}
-
-class _GateCheckDialogState extends State<_GateCheckDialog> {
-  final _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final code = _controller.text.trim().toUpperCase();
-    if (code.isEmpty) return;
-    Navigator.of(context).pop(code);
-  }
+  final LeavesController controller;
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Gate check'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+    final count = controller.pendingOverrides;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.acknowledged.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: AppColors.acknowledged.withValues(alpha: 0.4),
+        ),
+      ),
+      child: Row(
         children: [
-          const Text(
-            'Enter the pass code from the student’s gate pass. Departure is '
-            'recorded for approved passes; return for students who are away.',
-            style: TextStyle(color: AppColors.muted, fontSize: 13),
+          const Icon(
+            Icons.cloud_upload_outlined,
+            color: AppColors.acknowledged,
+            size: 18,
           ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            textCapitalization: TextCapitalization.characters,
-            textInputAction: TextInputAction.done,
-            inputFormatters: [
-              FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9-]')),
-              LengthLimitingTextInputFormatter(12),
-            ],
-            onSubmitted: (_) => _submit(),
-            decoration: const InputDecoration(
-              labelText: 'Gate pass code',
-              hintText: 'HG-1A2B3C',
-              prefixIcon: Icon(Icons.qr_code_2),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '$count offline override${count == 1 ? '' : 's'} waiting to sync. '
+              'Keep this phone online so the audit trail is uploaded.',
+              style: const TextStyle(fontSize: 12),
             ),
+          ),
+          TextButton(
+            onPressed: () => controller.syncPendingOverrides(),
+            child: const Text('Sync now'),
           ),
         ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('Record'),
-        ),
-      ],
     );
   }
 }

@@ -10,8 +10,10 @@ import { defineConfig } from 'vitest/config';
  *   test database, so files must not race each other. Individual tests
  *   within a file still share one server/worker, and each test creates its
  *   own rows, so order does not matter within a file.
- * - `pool: 'threads'`: avoids paying Node process startup once per file;
- *   this is the difference between a 96s and a ~55s suite on the dev laptop.
+ * - `pool: 'forks'`: Node 24 on Windows intermittently crashed the whole run
+ *   with a native access violation (0xC0000005) while recycling worker
+ *   threads across this Prisma/socket-heavy suite. Child processes isolate
+ *   native state per file and complete the suite reliably.
  * - `globalSetup` applies pending migrations once per run. It talks to
  *   TEST_DATABASE_URL only (see tests/helpers/testEnv.ts).
  *
@@ -35,7 +37,7 @@ export default defineConfig({
     ],
     setupFiles: ['./tests/helpers/env.ts'],
     globalSetup: ['./tests/globalSetup.ts'],
-    pool: 'threads',
+    pool: 'forks',
     fileParallelism: false,
     testTimeout: runningMultiInstance ? 90_000 : 15_000,
     hookTimeout: runningMultiInstance ? 90_000 : 60_000,

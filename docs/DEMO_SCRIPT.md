@@ -16,6 +16,13 @@ their evidence do not fit on two pages.)
 > environment. Set them up with `docs/DEMO_SETUP.md` first if you want them
 > live. nginx **is** running here; it is part of the demo topology.
 >
+> **Gate-pass update:** the static `HG-XXXXXX` flow described below was
+> replaced by rotating `hgpass://v1/...` QR passes. Approving a leave now makes
+> the student's phone show a live rotating QR; at the gate, use *Gate check* in
+> the dashboard/warden app (enroll that device once, scan the QR, confirm the
+> student's ID/photo) or the audited manual override. Legacy gate endpoints
+> return `410`. See `docs/QR_GATE_PASS.md`.
+>
 > **Environment this script assumes:** PM2 `api` ×3 (3001/3002/3003) + `worker`
 > ×1 + `leave-worker` ×1 (the overdue-leave sweep, metrics on :4002); nginx
 > 1.31.8 on **:8080** fronting those three instances; containers

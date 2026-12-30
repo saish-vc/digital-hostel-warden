@@ -278,7 +278,12 @@ function shapeSnapshot(snapshot: {
 }
 
 function pagination(query: Record<string, unknown>, defaultLimit = 20) {
-  const page = Math.max(1, Number.parseInt(String(query.page ?? '1'), 10) || 1);
+  // Bound the offset so a huge ?page= can never overflow Prisma's Int skip
+  // (which would surface as a 500) or ask Postgres to scan an absurd offset.
+  const page = Math.min(
+    10_000,
+    Math.max(1, Number.parseInt(String(query.page ?? '1'), 10) || 1),
+  );
   const limit = Math.min(
     100,
     Math.max(1, Number.parseInt(String(query.limit ?? String(defaultLimit)), 10) || defaultLimit),

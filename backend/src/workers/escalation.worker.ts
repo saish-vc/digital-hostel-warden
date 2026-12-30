@@ -12,7 +12,7 @@ import {
   reconcilePendingEscalations,
 } from './escalation.reconciler';
 
-assertProductionEnv(process.env, { jwt: false });
+assertProductionEnv(process.env, { jwt: false, gate: false });
 
 /**
  * Escalation worker — an INDEPENDENT process (npm run worker / worker:dev).
@@ -33,7 +33,8 @@ assertProductionEnv(process.env, { jwt: false });
  * increment inside THIS process — escalations_fired_total,
  * sms_sent_total{...} — live in this process's registry and would never be
  * scraped without an endpoint of its own. It is protected by the same
- * METRICS_TOKEN (?token=...) scheme as the API's /metrics endpoint.
+ * METRICS_TOKEN scheme as the API's /metrics endpoint (Authorization: Bearer
+ * preferred; ?token=... retained for existing local scrapers).
  */
 const WORKER_METRICS_PORT = Number(process.env.WORKER_METRICS_PORT ?? 4001);
 
@@ -51,16 +52,24 @@ const metricsServer = http.createServer(async (req, res) => {
     return;
   }
 
-  const provided = requestUrl.searchParams.get('token');
+  const authHeader = req.headers.authorization;
+  const bearer =
+    typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)
+      ? authHeader.replace(/^Bearer\s+/i, '').trim()
+      : '';
+  const provided = bearer || requestUrl.searchParams.get('token') || '';
   const expected = process.env.METRICS_TOKEN;
   if (
     !expected ||
-    !provided ||
     provided.length === 0 ||
     !timingSafeEqualStrings(provided, expected)
   ) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'METRICS_TOKEN missing or invalid (?token=...)' }));
+    res.end(
+      JSON.stringify({
+        error: 'METRICS_TOKEN missing or invalid (use Authorization: Bearer <token> or ?token=...)',
+      }),
+    );
     return;
   }
 

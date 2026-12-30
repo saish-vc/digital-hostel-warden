@@ -2,7 +2,7 @@ name: Frontends
 
 # Build validation for the web surfaces that are deployed to Azure Storage.
 # The warden Flutter app has its own workflow; this covers the dashboard and
-# the student web build (the student app has no unit-test suite yet).
+# the student app (analyze, unit tests, and web build).
 
 on:
   push:
@@ -58,5 +58,7 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter analyze
+      - name: Unit tests
+        run: flutter test
       - name: Build web
         run: flutter build web --release --base-href /student/ --dart-define=API_BASE_URL=https://api.example.invalid

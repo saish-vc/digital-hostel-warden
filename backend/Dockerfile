@@ -87,8 +87,8 @@ USER hostelguard
 EXPOSE 3001
 
 # Default CMD is the API, so the health check is valid for the image's default
-# process. Container Apps uses its own probes (workers expose /metrics on
-# 4001/4002 and get a tcpSocket probe; they never serve /health).
+# process. Container Apps uses its own HTTP probes: the API serves /health and
+# /health/ready on 3001; both workers expose /health and /metrics on 4001/4002.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-3001}/health" || exit 1
 

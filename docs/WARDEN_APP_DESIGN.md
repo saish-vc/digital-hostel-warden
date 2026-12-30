@@ -14,6 +14,14 @@ exists today, (b) the exact API/socket/push contract a native client must honour
 (e) every place where the brief, the code and the docs disagree. Nothing here
 authorises a change; the changes listed in §14 need an explicit go-ahead.
 
+> **Update — gate pass flow:** the static `gatePassCode` / `gatePassQr`
+> (`HG-XXXXXX`) design referenced later in this historical design was retired.
+> Gate verification now uses rotating `hgpass://v1/...` QR tokens, enrolled
+> campus devices, single-use HMAC challenges and audited manual overrides. See
+> `docs/QR_GATE_PASS.md`. `POST /leaves/:id/gate-departure` and
+> `POST /leaves/:id/gate-return` return `410 qr_verification_required`; use
+> `/gate/*` instead.
+
 ---
 
 ## 1. Scope

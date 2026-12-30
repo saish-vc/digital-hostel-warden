@@ -30,6 +30,7 @@ import healthRoutes from './routes/health.routes';
 import loadtestRoutes from './routes/loadtest.routes';
 import internalRoutes from './routes/internal.routes';
 import leaveRoutes from './routes/leave.routes';
+import gateRoutes from './routes/gate.routes';
 import parentRoutes from './routes/parent.routes';
 import studentRoutes from './routes/student.routes';
 
@@ -261,15 +262,30 @@ export function createApp(): AppBundle {
   app.use(globalLimiter);
 
   // -- 9. GET /metrics — Prometheus scraper -----------------------------------
-  // Protected by METRICS_TOKEN (?token=..., including in tests). NOT bound
-  // to 127.0.0.1: Prometheus runs in a docker-compose container and would
-  // scrape http://host.docker.internal:300x — a localhost bind is
-  // unreachable from there. The token is the protection; it is compared
-  // timing-safe.
+  // Protected by METRICS_TOKEN, accepted as `Authorization: Bearer <token>`
+  // (preferred: keeps secrets out of URLs/logs) or `?token=...` for existing
+  // local scraper configs. NOT bound to 127.0.0.1: Prometheus runs in a
+  // docker-compose container and would scrape http://host.docker.internal:300x
+  // — a localhost bind is unreachable from there. The token is the
+  // protection; it is compared timing-safe.
+  const metricsTokenFromRequest = (req: Request): string | null => {
+    const authorization = req.header('authorization');
+    if (authorization) {
+      const match = /^Bearer\s+(.+)$/i.exec(authorization.trim());
+      if (match && match[1].trim().length > 0) {
+        return match[1].trim();
+      }
+    }
+    const queryToken = req.query.token;
+    return typeof queryToken === 'string' && queryToken.length > 0
+      ? queryToken
+      : null;
+  };
+
   const isMetricsAuthorized = (req: Request): boolean => {
     const expected = process.env.METRICS_TOKEN;
-    const provided = req.query.token;
-    if (!expected || typeof provided !== 'string' || provided.length === 0) {
+    const provided = metricsTokenFromRequest(req);
+    if (!expected || !provided) {
       return false;
     }
     const expectedHash = crypto.createHash('sha256').update(expected).digest();
@@ -280,9 +296,9 @@ export function createApp(): AppBundle {
   app.get('/metrics', async (req, res) => {
     if (!isMetricsAuthorized(req)) {
       logger.warn({ ip: req.ip }, 'metrics_access_denied');
-      res
-        .status(401)
-        .json({ error: 'METRICS_TOKEN missing or invalid (?token=...)' });
+      res.status(401).json({
+        error: 'METRICS_TOKEN missing or invalid (use Authorization: Bearer <token> or ?token=...)',
+      });
       return;
     }
     logger.info({ ip: req.ip }, 'metrics_scraped');
@@ -300,6 +316,7 @@ export function createApp(): AppBundle {
   // Singular alias for the same router. The dashboard, Flutter app and
   // existing tests use /leaves; the leave-approval API contract names /leave.
   app.use('/leave', leaveRoutes);
+  app.use('/gate', gateRoutes);
 
   // Guardian surface. OFF by default in production (src/config/features.ts):
   // an institution must opt in before any parent route exists at all.
@@ -386,26 +403,11 @@ export function createApp(): AppBundle {
     if (user.role === 'WARDEN') {
       socket.join('wardens');
     } else if (user.role === 'PARENT') {
+      // Only the guardian's own room. Child events are emitted to the rooms
+      // of parents who hold an ACTIVE link at notify time (parent-notify
+      // service), so revoking a link stops socket delivery immediately
+      // instead of only on reconnect.
       socket.join(`parent:${user.id}`);
-      // Join exactly the child rooms of ACTIVE links. The query runs after
-      // connect so a slow DB never blocks the handshake; events emitted while
-      // it resolves are simply missed and recovered by the REST snapshot.
-      void prisma.parentStudentLink
-        .findMany({
-          where: { parentId: user.id, status: 'ACTIVE' },
-          select: { studentId: true },
-        })
-        .then((links) => {
-          for (const link of links) {
-            socket.join(`child:${link.studentId}`);
-          }
-        })
-        .catch((error) => {
-          logger.warn(
-            { err: error instanceof Error ? error.message : error, parentId: user.id },
-            '[socket] could not resolve parent child rooms',
-          );
-        });
     } else {
       socket.join(`student:${user.id}`);
     }

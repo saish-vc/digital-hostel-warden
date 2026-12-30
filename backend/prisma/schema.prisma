@@ -42,6 +42,8 @@ model Campus {
   name           String
   address        String?
   blocks         Block[]
+  gateDevices    GateDevice[]
+  gateAudits     GateVerificationAudit[]
   createdAt      DateTime     @default(now())
 
   @@index([organizationId], map: "idx_campus_organization")
@@ -93,6 +95,8 @@ model Warden {
   acknowledgedAlerts EmergencyAlert[]
   deviceTokens       DeviceToken[]
   reviewedLeaves     LeaveRequest[]   @relation("leaveReviewer")
+  gateDevices        GateDevice[]
+  gateVerifications  GateVerificationAudit[]
 
   @@index([blockId], map: "idx_wardens_block")
 }
@@ -161,17 +165,110 @@ model LeaveRequest {
   gatePassQr        String?
   departedGateBy    String?
   returnedGateBy    String?
+  // Audited return flag: set when a student re-enters after expectedReturn.
+  lateReturn        Boolean      @default(false)
+  lateReturnMinutes Int?
   reviewedBy        String?
   reviewer          Warden?      @relation("leaveReviewer", fields: [reviewedBy], references: [id])
   reviewedAt        DateTime?
   reviewRemarks     String?
   overdueNotifiedAt DateTime?
+  gateTokens        GatePassToken[]
+  gateVerifications GateVerificationAudit[]
   createdAt         DateTime     @default(now())
   updatedAt         DateTime     @updatedAt
 
   @@index([studentId, status], map: "idx_leave_student_status")
   @@index([status, departureTime], map: "idx_leave_status_departure")
   @@index([status, expectedReturn], map: "idx_leave_overdue")
+}
+
+// ---------------------------------------------------------------------------
+// QR Gate Pass Verification
+// ---------------------------------------------------------------------------
+// Rotating passes are opaque 256-bit bearer tokens. Only SHA-256 hashes are
+// stored; the plaintext QR payload is returned once by GET /leaves/:id/pass.
+// Verification is online-first and requires an enrolled gate device bound to
+// the student's campus plus a single-use HMAC challenge. Legacy static
+// `gatePassCode` values are retained only as historical data.
+
+model GateDevice {
+  id               String   @id @default(uuid())
+  wardenId         String
+  warden           Warden   @relation(fields: [wardenId], references: [id], onDelete: Cascade)
+  campusId         String
+  campus           Campus   @relation(fields: [campusId], references: [id], onDelete: Restrict)
+  label            String
+  // Device secret is AES-256-GCM encrypted at rest; never returned again.
+  secretCiphertext String
+  secretIv         String
+  secretTag        String
+  status           String   @default("ACTIVE") // ACTIVE | REVOKED
+  lastSeenAt       DateTime?
+  revokedAt        DateTime?
+  createdAt        DateTime @default(now())
+
+  challenges    GateChallenge[]
+  verifications GateVerificationAudit[]
+
+  @@index([wardenId, status], map: "idx_gate_devices_warden")
+  @@index([campusId, status], map: "idx_gate_devices_campus")
+}
+
+model GateChallenge {
+  id        String   @id @default(uuid())
+  deviceId  String
+  device    GateDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  nonce     String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([deviceId, expiresAt], map: "idx_gate_challenge_device_exp")
+}
+
+model GatePassToken {
+  id               String       @id @default(uuid())
+  leaveRequestId   String
+  leaveRequest     LeaveRequest @relation(fields: [leaveRequestId], references: [id], onDelete: Cascade)
+  purpose          String       // EXIT | RETURN
+  tokenHash        String       @unique
+  expiresAt        DateTime
+  usedAt           DateTime?
+  revokedAt        DateTime?
+  consumedByDevice String?
+  createdAt        DateTime     @default(now())
+
+  @@index([leaveRequestId, purpose, revokedAt], map: "idx_gate_tokens_leave_purpose")
+  @@index([expiresAt], map: "idx_gate_tokens_exp")
+}
+
+model GateVerificationAudit {
+  id                String        @id @default(uuid())
+  leaveRequestId    String?
+  leaveRequest      LeaveRequest? @relation(fields: [leaveRequestId], references: [id], onDelete: SetNull)
+  wardenId          String
+  warden            Warden        @relation(fields: [wardenId], references: [id], onDelete: Restrict)
+  deviceId          String?
+  device            GateDevice?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  campusId          String?
+  campus            Campus?       @relation(fields: [campusId], references: [id], onDelete: SetNull)
+  studentId         String?
+  purpose           String?       // EXIT | RETURN
+  method            String        // QR | MANUAL_OVERRIDE
+  result            String        // ACCEPTED | DENIED
+  reason            String?       // denial code or mandatory override reason
+  identityVerified  Boolean       @default(false)
+  lateReturn        Boolean       @default(false)
+  offlineFallback   Boolean       @default(false)
+  occurredAt        DateTime?
+  clientEventId     String?       @unique
+  ip                String?
+  createdAt         DateTime      @default(now())
+
+  @@index([leaveRequestId, createdAt], map: "idx_gate_audit_leave")
+  @@index([wardenId, createdAt], map: "idx_gate_audit_warden")
+  @@index([campusId, createdAt], map: "idx_gate_audit_campus")
 }
 
 // ---------------------------------------------------------------------------

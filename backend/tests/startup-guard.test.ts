@@ -13,6 +13,7 @@ const base: NodeJS.ProcessEnv = {
   NODE_ENV: 'production',
   JWT_SECRET: 'a'.repeat(48),
   METRICS_TOKEN: 'm'.repeat(32),
+  GATE_DEVICE_KEY: 'g'.repeat(48),
   SMS_PROVIDER: 'twilio',
   TWILIO_ACCOUNT_SID: 'AC00000000000000000000000000000000',
   TWILIO_AUTH_TOKEN: 'test-auth-token-placeholder',
@@ -67,6 +68,18 @@ describe('productionEnvProblems', () => {
     ).toContain('METRICS_TOKEN is missing or still contains CHANGE-ME');
   });
 
+  it('rejects missing, placeholder or short GATE_DEVICE_KEY', () => {
+    expect(
+      productionEnvProblems({ ...base, GATE_DEVICE_KEY: '' }),
+    ).toContain('GATE_DEVICE_KEY is missing or still contains CHANGE-ME');
+    expect(
+      productionEnvProblems({ ...base, GATE_DEVICE_KEY: 'CHANGE-ME-gate-key' }),
+    ).toContain('GATE_DEVICE_KEY is missing or still contains CHANGE-ME');
+    expect(
+      productionEnvProblems({ ...base, GATE_DEVICE_KEY: 'too-short' }),
+    ).toContain('GATE_DEVICE_KEY must be at least 32 characters');
+  });
+
   it('rejects SMS_PROVIDER=mock', () => {
     expect(productionEnvProblems({ ...base, SMS_PROVIDER: 'mock' })).toContain(
       'SMS_PROVIDER=mock is development-only; configure twilio',
@@ -88,7 +101,7 @@ describe('productionEnvProblems', () => {
     expect(
       productionEnvProblems(
         { NODE_ENV: 'production', METRICS_TOKEN: 'm'.repeat(32) },
-        { jwt: false, sms: false },
+        { jwt: false, sms: false, gate: false },
       ),
     ).toEqual([]);
   });

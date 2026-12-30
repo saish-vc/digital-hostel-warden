@@ -20,6 +20,8 @@ class Leave {
     required this.createdAt,
     required this.student,
     required this.reviewerName,
+    this.lateReturn = false,
+    this.lateReturnMinutes,
   });
 
   final String id;
@@ -40,6 +42,8 @@ class Leave {
   final DateTime? createdAt;
   final StudentInfo student;
   final String? reviewerName;
+  final bool lateReturn;
+  final int? lateReturnMinutes;
 
   bool get isSubmitted => status == 'SUBMITTED';
   bool get isApproved => status == 'APPROVED';
@@ -77,6 +81,10 @@ class Leave {
             : const {},
       ),
       reviewerName: reviewerName,
+      lateReturn: json['lateReturn'] == true,
+      lateReturnMinutes: json['lateReturnMinutes'] is num
+          ? (json['lateReturnMinutes'] as num).toInt()
+          : null,
     );
   }
 

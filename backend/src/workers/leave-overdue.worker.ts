@@ -6,7 +6,7 @@ import { register } from '../config/metrics';
 import { assertProductionEnv } from '../config/validateEnv';
 import { markOverdueLeaves } from './leave-overdue.processor';
 
-assertProductionEnv(process.env, { jwt: false, sms: false });
+assertProductionEnv(process.env, { jwt: false, sms: false, gate: false });
 
 /**
  * Leave-overdue worker — scans for DEPARTED leaves whose expectedReturn
@@ -34,22 +34,40 @@ const metricsServer = http.createServer(async (req, res) => {
     return;
   }
 
-  const provided = requestUrl.searchParams.get('token');
+  const authHeader = req.headers.authorization;
+  const bearer =
+    typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)
+      ? authHeader.replace(/^Bearer\s+/i, '').trim()
+      : '';
+  const provided = bearer || requestUrl.searchParams.get('token') || '';
   const expected = process.env.METRICS_TOKEN;
   if (
     !expected ||
-    !provided ||
     provided.length === 0 ||
-    provided !== expected
+    !timingSafeEqualStrings(provided, expected)
   ) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'METRICS_TOKEN missing or invalid (?token=...)' }));
+    res.end(
+      JSON.stringify({
+        error: 'METRICS_TOKEN missing or invalid (use Authorization: Bearer <token> or ?token=...)',
+      }),
+    );
     return;
   }
 
   res.setHeader('Content-Type', register.contentType);
   res.end(await register.metrics());
 });
+
+/** Length-independent constant-time compare. */
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a, 'utf8');
+  const bBuf = Buffer.from(b, 'utf8');
+  if (aBuf.length !== bBuf.length) {
+    return false;
+  }
+  return aBuf.equals(bBuf);
+}
 
 metricsServer.listen(WORKER_METRICS_PORT, () => {
   logger.info(

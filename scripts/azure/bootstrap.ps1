@@ -52,8 +52,10 @@ $providers = @(
   'Microsoft.Cache',
   'Microsoft.ContainerRegistry',
   'Microsoft.DBforPostgreSQL',
+  'Microsoft.Insights',
   'Microsoft.KeyVault',
   'Microsoft.ManagedIdentity',
+  'Microsoft.Network',
   'Microsoft.OperationalInsights',
   'Microsoft.Storage'
 )
@@ -88,10 +90,14 @@ az ad app federated-credential create `
   --parameters $credential `
   --only-show-errors | Out-Null
 
-# Contributor       → create/update Azure resources
-# User Access Admin → create the managed-identity role assignments in Bicep
-# KV Secrets Officer→ write/read Key Vault secrets during deployment
-foreach ($role in @('Contributor', 'User Access Administrator', 'Key Vault Secrets Officer')) {
+# Contributor                 → create/update Azure resources
+# User Access Admin           → create the managed-identity role assignments in Bicep
+# KV Secrets Officer          → write/read Key Vault secrets during deployment
+# Storage Blob Data Contributor → upload static bundles with --auth-mode login
+#   (the storage account disables shared-key access, so Contributor alone
+#   cannot write blobs; the role is inherited by the storage account created
+#   later in the same resource group)
+foreach ($role in @('Contributor', 'User Access Administrator', 'Key Vault Secrets Officer', 'Storage Blob Data Contributor')) {
   Write-Host "Assigning $role on the resource group..."
   az role assignment create `
     --assignee-object-id $principalId `
@@ -112,5 +118,7 @@ Write-Host "AZURE_TENANT_ID=$tenantId"
 Write-Host "AZURE_SUBSCRIPTION_ID=$SubscriptionId"
 Write-Host ''
 Write-Host 'Also add the application secrets listed in docs/AZURE_DEPLOYMENT.md'
-Write-Host '(PostgreSQL password, JWT secret, metrics token, Twilio values).'
+Write-Host '(PostgreSQL password, JWT secret, GATE_DEVICE_KEY, metrics token, Twilio values).'
+Write-Host 'If you already ran bootstrap earlier, rerun it so this service principal'
+Write-Host 'receives the Storage Blob Data Contributor role.'
 Write-Host '====================================================================='

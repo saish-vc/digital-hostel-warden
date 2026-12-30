@@ -1,15 +1,18 @@
 name: Deploy to Azure
 
 # Manual, environment-protected deployment. The workflow uses GitHub OIDC
-# (no long-lived Azure credentials) and is split into two Bicep phases:
+# (no long-lived Azure credentials) and is split into phases:
+#   0. test gate: backend tests, dashboard build, warden/student analyze+tests
 #   1. core platform (ACR, database, cache, storage, Key Vault, identity)
-#   2. images are built/pushed, then Container Apps + migration job are deployed
+#   2. images are built/pushed, migration job is deployed and run, then the
+#      API/worker revisions are deployed so schema changes land first
 #
 # Prerequisites (see docs/AZURE_DEPLOYMENT.md):
 #   * infra/core.bicep + infra/apps.bicep validated with `bicep build`
 #   * Azure app registration federated to this repository's `production`
 #     environment, with Contributor + User Access Administrator + Key Vault
-#     Secrets Officer on the target resource group
+#     Secrets Officer + Storage Blob Data Contributor on the target resource
+#     group (scripts/azure/bootstrap.ps1)
 #   * repository/environment secrets listed in the docs
 
 on:
@@ -39,6 +42,18 @@ on:
         description: Extra CORS origins, comma separated (custom domains)
         required: false
         default: ''
+      private_networking:
+        description: Use VNet-integrated Container Apps with private endpoints for PostgreSQL, Redis, Key Vault, and ACR (Premium)
+        type: boolean
+        default: true
+      alert_action_group_id:
+        description: Optional existing Azure Monitor action group resource ID notified by restart and API 5xx alerts
+        required: false
+        default: ''
+      run_sos_smoke:
+        description: Run destructive k6 SOS smoke test (requires seeded loadtest_student_* accounts; enables /loadtest/cleanup; demo/staging only)
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
@@ -49,8 +64,108 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Test gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hostel_emergency_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hostel_emergency_test"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hostel_emergency_test?schema=public
+      DIRECT_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hostel_emergency_test?schema=public
+      TEST_REDIS_URL: redis://localhost:6379/1
+      JWT_SECRET: ci-only-test-secret-do-not-use-outside-ci
+      ESCALATION_DELAY_MS: '500'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js for backend
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Generate Prisma client
+        working-directory: backend
+        run: npx prisma generate
+
+      - name: Apply migrations to test database
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+        run: npx prisma migrate deploy
+
+      - name: Run backend tests
+        working-directory: backend
+        run: npm test
+
+      - name: Set up Node.js for dashboard
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: warden-dashboard/package-lock.json
+
+      - name: Build warden dashboard
+        working-directory: warden-dashboard
+        env:
+          VITE_API_URL: https://api.example.invalid
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.2'
+          cache: true
+
+      - name: Analyze and test warden app
+        working-directory: warden_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Analyze and test student app
+        working-directory: student_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
   deploy:
     name: Provision and deploy
+    needs: validate
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 75
@@ -60,10 +175,67 @@ jobs:
       IMAGE_TAG: ${{ inputs.image_tag != '' && inputs.image_tag || github.sha }}
       ESCALATION_DELAY_MS: ${{ inputs.escalation_delay_ms }}
       EXTRA_CORS_ORIGINS: ${{ inputs.extra_cors_origins }}
+      PRIVATE_NETWORKING: ${{ inputs.private_networking }}
+      ALERT_ACTION_GROUP_ID: ${{ inputs.alert_action_group_id }}
+      RUN_SOS_SMOKE: ${{ inputs.run_sos_smoke }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate Bicep templates
+        run: |
+          set -euo pipefail
+          az bicep build --file infra/core.bicep --stdout > /dev/null
+          az bicep build --file infra/apps.bicep --stdout > /dev/null
+
+      - name: Validate required secrets
+        env:
+          POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          GATE_DEVICE_KEY: ${{ secrets.GATE_DEVICE_KEY }}
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_FROM_NUMBER: ${{ secrets.TWILIO_FROM_NUMBER }}
+          WARDEN_ONCALL_PHONE: ${{ secrets.WARDEN_ONCALL_PHONE }}
+        run: |
+          set -euo pipefail
+          missing=0
+          require_secret() {
+            local name="$1" min_len="$2"
+            local value="${!name:-}"
+            if [[ -z "$value" ]]; then
+              echo "::error::Missing required secret: $name"
+              missing=1
+              return
+            fi
+            if [[ "$value" == *CHANGE-ME* ]]; then
+              echo "::error::Secret $name still contains CHANGE-ME"
+              missing=1
+              return
+            fi
+            if (( ${#value} < min_len )); then
+              echo "::error::Secret $name must be at least ${min_len} characters"
+              missing=1
+            fi
+          }
+          require_secret POSTGRES_ADMIN_PASSWORD 12
+          require_secret JWT_SECRET 32
+          require_secret GATE_DEVICE_KEY 32
+          require_secret METRICS_TOKEN 16
+          require_secret TWILIO_ACCOUNT_SID 1
+          require_secret TWILIO_AUTH_TOKEN 1
+          require_secret TWILIO_FROM_NUMBER 1
+          require_secret WARDEN_ONCALL_PHONE 1
+          if (( missing != 0 )); then
+            exit 1
+          fi
+          if [[ ! "$WARDEN_ONCALL_PHONE" =~ ^\+\d{7,15}$ ]]; then
+            echo "::error::WARDEN_ONCALL_PHONE must be in E.164 format (+ followed by 7-15 digits)"
+            exit 1
+          fi
+          echo "required secrets present"
 
       - name: Azure login (OIDC)
         uses: azure/login@v2
@@ -87,6 +259,7 @@ jobs:
         env:
           POSTGRES_ADMIN_PASSWORD: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          GATE_DEVICE_KEY: ${{ secrets.GATE_DEVICE_KEY }}
           METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
           TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
@@ -95,12 +268,19 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT_B64: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_B64 }}
         run: |
           set -euo pipefail
+          # With privateNetworking=true, Key Vault public network access is
+          # disabled and Container Apps use its private endpoint. ARM template
+          # secret deployments use the Azure Resource Manager control plane,
+          # which is not blocked by the Key Vault firewall, so the runner does
+          # not need a Key Vault data-plane IP allow-list entry.
           params=(
             "location=$LOCATION"
             "environment=prod"
             "postgresAdminPassword=$POSTGRES_ADMIN_PASSWORD"
             "jwtSecret=$JWT_SECRET"
+            "gateDeviceKey=$GATE_DEVICE_KEY"
             "metricsToken=$METRICS_TOKEN"
+            "privateNetworking=$PRIVATE_NETWORKING"
             "twilioAccountSid=$TWILIO_ACCOUNT_SID"
             "twilioAuthToken=$TWILIO_AUTH_TOKEN"
             "twilioFromNumber=$TWILIO_FROM_NUMBER"
@@ -167,17 +347,20 @@ jobs:
         run: sleep 30
 
       # -----------------------------------------------------------------------
-      # Phase 2 — Container Apps + migration job
+      # Phase 2 — migration job, migrate, then Container Apps
       # -----------------------------------------------------------------------
-      - name: Deploy container apps
-        id: apps
+      # Deploy the migration job alone first. Deploying the new API/worker
+      # revisions before `prisma migrate deploy` would let new code boot
+      # against the previous schema.
+      - name: Deploy migration job
+        id: migrate-app
         env:
           FIREBASE_ENABLED: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_B64 != '' }}
         run: |
           set -euo pipefail
           az deployment group create \
             --resource-group "$RESOURCE_GROUP" \
-            --name "apps-${GITHUB_RUN_ID}" \
+            --name "apps-migrate-${GITHUB_RUN_ID}" \
             --template-file infra/apps.bicep \
             --parameters \
               "imageTag=${IMAGE_TAG}" \
@@ -190,12 +373,13 @@ jobs:
               "firebaseEnabled=${FIREBASE_ENABLED}" \
               "extraCorsOrigins=${EXTRA_CORS_ORIGINS}" \
               "escalationDelayMs=${ESCALATION_DELAY_MS}" \
+              "alertActionGroupId=${ALERT_ACTION_GROUP_ID}" \
+              "allowLoadtestCleanup=${RUN_SOS_SMOKE}" \
+              "deployWorkloads=false" \
             --query properties.outputs \
-            -o json > apps-outputs.json
+            -o json > migrate-outputs.json
 
-          echo "API_BASE_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
-          echo "MIGRATION_JOB_NAME=$(jq -r '.migrationJobName.value' apps-outputs.json)" >> "$GITHUB_ENV"
-          echo "VITE_API_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
+          echo "MIGRATION_JOB_NAME=$(jq -r '.migrationJobName.value' migrate-outputs.json)" >> "$GITHUB_ENV"
 
       - name: Run database migrations
         run: |
@@ -227,6 +411,35 @@ jobs:
 
           echo "::error::Migration job timed out"
           exit 1
+
+      - name: Deploy container apps
+        id: apps
+        env:
+          FIREBASE_ENABLED: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_B64 != '' }}
+        run: |
+          set -euo pipefail
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "apps-${GITHUB_RUN_ID}" \
+            --template-file infra/apps.bicep \
+            --parameters \
+              "imageTag=${IMAGE_TAG}" \
+              "acrLoginServer=${ACR_LOGIN_SERVER}" \
+              "containerAppsEnvironmentId=${CONTAINER_ENV_ID}" \
+              "containerAppsDefaultDomain=${CONTAINER_ENV_DOMAIN}" \
+              "keyVaultUri=${KEY_VAULT_URI}" \
+              "managedIdentityId=${MANAGED_IDENTITY_ID}" \
+              "staticWebsiteUrl=${STATIC_URL}" \
+              "firebaseEnabled=${FIREBASE_ENABLED}" \
+              "extraCorsOrigins=${EXTRA_CORS_ORIGINS}" \
+              "escalationDelayMs=${ESCALATION_DELAY_MS}" \
+              "alertActionGroupId=${ALERT_ACTION_GROUP_ID}" \
+              "allowLoadtestCleanup=${RUN_SOS_SMOKE}" \
+            --query properties.outputs \
+            -o json > apps-outputs.json
+
+          echo "API_BASE_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
+          echo "VITE_API_URL=$(jq -r '.apiBaseUrl.value' apps-outputs.json)" >> "$GITHUB_ENV"
 
       # -----------------------------------------------------------------------
       # Frontends
@@ -317,11 +530,14 @@ jobs:
       # Publish static assets
       # -----------------------------------------------------------------------
       - name: Publish dashboard
-        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" warden-dashboard/dist ""
+        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" warden-dashboard/dist "" "assets"
 
       - name: Publish student web
-        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" student_app/build/web "student"
+        run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" student_app/build/web "student" "."
 
+      # The downloads folder carries the tracked landing page plus optional
+      # freshly built APKs. Do not prune here: when build_apks=false the
+      # previously published APKs should remain downloadable.
       - name: Publish APK downloads
         run: bash scripts/azure/upload-static.sh "$STORAGE_ACCOUNT_NAME" downloads "downloads"
 
@@ -329,32 +545,72 @@ jobs:
       # Smoke tests
       # -----------------------------------------------------------------------
       - name: Smoke test API
+        env:
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -z "${METRICS_TOKEN:-}" ]]; then
+            echo "::error::METRICS_TOKEN secret is empty"
+            exit 1
+          fi
+
+          ready=0
           for attempt in $(seq 1 18); do
-            if curl -fsS "${API_BASE_URL}/health/ready" -o health.json; then
+            if curl -fsS "${API_BASE_URL}/health" -o health.json \
+              && curl -fsS "${API_BASE_URL}/health/ready" -o ready.json; then
               cat health.json
-              exit 0
+              echo
+              cat ready.json
+              echo
+              ready=1
+              break
             fi
             echo "API not ready yet [$attempt]"
             sleep 10
           done
-          echo "::error::API never became ready"
-          exit 1
+          if [[ "$ready" != "1" ]]; then
+            echo "::error::API never became healthy/ready"
+            exit 1
+          fi
+
+          unauthenticated=$(curl -sS -o /dev/null -w '%{http_code}' "${API_BASE_URL}/metrics")
+          if [[ "$unauthenticated" != "401" ]]; then
+            echo "::error::/metrics must reject unauthenticated requests with 401 (got $unauthenticated)"
+            exit 1
+          fi
+          authenticated=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${METRICS_TOKEN}" \
+            "${API_BASE_URL}/metrics")
+          if [[ "$authenticated" != "200" ]]; then
+            echo "::error::/metrics bearer auth failed (got $authenticated)"
+            exit 1
+          fi
+          echo "API health and metrics auth OK"
 
       - name: Smoke test static site
+        env:
+          BUILD_APKS: ${{ inputs.build_apks }}
         run: |
           set -euo pipefail
-          curl -fsS "${STATIC_URL}/" -o index.html
-          curl -fsS "${STATIC_URL}/downloads/" -o downloads.html
+          base="${STATIC_URL%/}"
+          curl -fsS "$base/" -o index.html
+          curl -fsS "$base/student/" -o student.html
+          curl -fsS "$base/downloads/" -o downloads.html
           grep -q "HostelGuard" index.html
+          grep -qi "<!doctype html" student.html
           grep -q "Warden-HostelGuard.apk" downloads.html
+          if [[ "$BUILD_APKS" == "true" ]]; then
+            curl -fsSI "$base/downloads/Warden-HostelGuard.apk" >/dev/null
+            curl -fsSI "$base/downloads/Student-HostelGuard.apk" >/dev/null
+          fi
           echo "static site OK"
 
       - name: Set up k6
+        if: ${{ inputs.run_sos_smoke }}
         uses: grafana/setup-k6-action@v1
 
-      - name: Run k6 SOS smoke test
+      - name: Run k6 SOS smoke test (optional)
+        if: ${{ inputs.run_sos_smoke }}
         env:
           API_URL: ${{ env.API_BASE_URL }}
           CLEANUP_TOKEN: ${{ secrets.METRICS_TOKEN }}

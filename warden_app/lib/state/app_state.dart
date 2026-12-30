@@ -59,7 +59,7 @@ class AppState extends ChangeNotifier {
       onUnauthorized: _handleUnauthorized,
     );
     alerts = AlertsController(api);
-    leaves = LeavesController(api);
+    leaves = LeavesController(api, userIdProvider: () => _user?.id);
 
     PushService.instance.deviceToken.addListener(_syncPushToken);
     PushService.instance.openAlertId.addListener(_onOpenAlert);

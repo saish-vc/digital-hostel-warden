@@ -1,10 +1,19 @@
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
+import 'config.dart';
 import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
+import 'services/api.dart';
 
 void main() {
+  if (kReleaseMode &&
+      (!AppConfig.hasApiBase || !AppConfig.apiBase.startsWith('https://'))) {
+    throw StateError(
+      'Release builds must pass --dart-define=API_BASE_URL=https://<host> '
+      '(cleartext traffic is blocked).',
+    );
+  }
   runApp(const StudentApp());
 }
 
@@ -46,11 +55,10 @@ class _AuthGateState extends State<AuthGate> {
   }
 
   Future<void> _restoreSession() async {
-    final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('token');
+    final hasSession = await ApiService.hasSession();
 
     if (!mounted) return;
-    setState(() => _loggedIn = token != null && token.isNotEmpty);
+    setState(() => _loggedIn = hasSession);
   }
 
   @override

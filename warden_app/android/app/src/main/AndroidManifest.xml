@@ -2,6 +2,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Rotating QR gate-pass scanning at the security desk. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <!-- Full-screen alarm on Android 10+ (Android 14+ may require the user to
          grant this from Settings; the app degrades to a heads-up notification). -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />

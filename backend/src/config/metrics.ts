@@ -6,7 +6,8 @@ import { logger } from './logger';
  * THE Prometheus registry + every custom metric the system exposes.
  *
  * One Registry per PROCESS (module singleton). The three API instances each
- * own an in-memory registry scraped via GET /metrics?token=... (see app.ts),
+ * own an in-memory registry scraped via GET /metrics (Bearer METRICS_TOKEN,
+ * with ?token=... retained for existing scrapers; see app.ts),
  * and the escalation worker exposes its own registry through a tiny HTTP
  * server on WORKER_METRICS_PORT (see escalation.worker.ts) — because the
  * counters it owns (escalations_fired_total, sms_sent_total) are incremented
@@ -181,6 +182,13 @@ export const leaveOverdueTotal = new Counter({
 export const leaveCurrentlyAway = new Gauge({
   name: 'leave_currently_away',
   help: 'Count of students currently departed on approved leaves',
+  registers: [register],
+});
+
+export const gateVerificationsTotal = new Counter({
+  name: 'gate_verifications_total',
+  help: 'Gate verification attempts by purpose, method and result',
+  labelNames: ['purpose', 'method', 'result'] as const,
   registers: [register],
 });
 

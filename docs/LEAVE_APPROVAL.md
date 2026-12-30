@@ -21,7 +21,7 @@ The router is mounted twice — `app.use('/leaves', leaveRoutes)` and
 | --- | --- | --- |
 | Create a request | `POST /leaves` (alias `POST /leave`) | STUDENT |
 | List my requests | `GET /leaves/my` | STUDENT |
-| Get my gate pass | `GET /leaves/:id/pass` | STUDENT (owner, APPROVED/DEPARTED) |
+| Get my rotating gate pass | `GET /leaves/:id/pass` (returns short-lived `passToken`; 409 `pass_closed` when closed) | STUDENT (owner, APPROVED/DEPARTED/OVERDUE) |
 | Cancel while pending | `DELETE /leaves/:id` or `PATCH /leaves/:id/cancel` | STUDENT (owner) |
 | Off-campus SOS | `POST /leaves/:id/emergency` | STUDENT (owner) |
 | List all requests (filters) | `GET /leaves?status=&type=&studentName=&from=&to=&page=&limit=` | WARDEN |
@@ -32,8 +32,9 @@ The router is mounted twice — `app.use('/leaves', leaveRoutes)` and
 | Decide | `PATCH /leaves/:id/review` `{status, decisionNote?}` | WARDEN |
 | Approve | `PATCH /leaves/:id/approve` `{decisionNote?}` | WARDEN |
 | Reject | `PATCH /leaves/:id/reject` `{decisionNote?}` | WARDEN |
-| Record gate exit | `POST /leaves/:id/gate-departure` `{gatePassCode?}` | WARDEN |
-| Record gate return | `POST /leaves/:id/gate-return` | WARDEN |
+| QR gate devices / challenge / verify / override / audit | `/gate/*` (see `docs/QR_GATE_PASS.md`) | WARDEN |
+| Legacy gate exit (retired) | `POST /leaves/:id/gate-departure` → **410** `qr_verification_required` | WARDEN |
+| Legacy gate return (retired) | `POST /leaves/:id/gate-return` → **410** `qr_verification_required` | WARDEN |
 
 ### Specification terms → implementation
 
@@ -55,16 +56,21 @@ in `LeaveRequest` (the last migration is
 ## 2. Status machine
 
 ```
-SUBMITTED ──approve──▶ APPROVED ──gate-departure──▶ DEPARTED ──gate-return──▶ RETURNED
-    │                     │                            │
-    ├──reject──▶ REJECTED │                            └──(worker)──▶ OVERDUE ──gate-return──▶ RETURNED
+SUBMITTED ──approve──▶ APPROVED ──QR/override exit──▶ DEPARTED ──QR/override return──▶ RETURNED
+    │                     │                               │
+    ├──reject──▶ REJECTED │                               └──(worker)──▶ OVERDUE ──QR/override return──▶ RETURNED
     └──cancel──▶ CANCELLED
 
 APPROVED and REJECTED are terminal for review: any further decision returns 409.
 ```
 
-- A gate pass code (`HG-XXXXXX`) and signed QR payload are generated only on
-  approval.
+- Approval no longer issues a static `HG-XXXXXX` pass code. The student's phone
+  fetches a short-lived rotating `hgpass://v1/...` token from
+  `GET /leaves/:id/pass`; the server stores only its SHA-256 hash. Exit and
+  return each require a fresh purpose-bound token verified by an enrolled
+  campus gate device plus a physical ID/photo check. The legacy
+  `gatePassCode` / `gatePassQr` columns remain inert and the legacy gate routes
+  return `410`. Full contract: **`docs/QR_GATE_PASS.md`**.
 - The overdue worker (`leave-overdue.worker.ts`) flips `DEPARTED` rows past
   `expectedReturn` to `OVERDUE` every 5 minutes. Unchanged by this work.
 
@@ -89,7 +95,10 @@ On decisions/transitions:
 - Only the owning student can cancel (403 otherwise).
 - Only a `WARDEN` can review; only a `STUDENT` can create/cancel.
 - Gate departure requires `APPROVED`; gate return requires `DEPARTED` or
-  `OVERDUE`; a supplied gate-pass code must match.
+  `OVERDUE`. Movements are recorded only through `/gate/verify` (rotating QR +
+  single-use device challenge + identity check) or the audited `/gate/override`
+  fallback; returns from `OVERDUE` are flagged with `lateReturn` /
+  `lateReturnMinutes`.
 
 `GET /leaves` accepts `status`, `type`, `studentName`, and a departure window
 `from`/`to` (ISO dates, inclusive). An unparseable date returns 400.
@@ -104,7 +113,7 @@ All events are emitted to the `wardens` room; student events go to
 | Event | Target | Payload |
 | --- | --- | --- |
 | `leave:created` | wardens | full leave row |
-| `leave:updated` | wardens + owning student | full row (approval/rejection, with `gatePassCode`) |
+| `leave:updated` | wardens + owning student | full row (approval/rejection; no static pass code is issued) |
 | `leave:cancelled` | wardens (`{id, studentId}`) + owning student (full row) | see left |
 | `leave:departed` | wardens + owning student | full row |
 | `leave:returned` | wardens + owning student | full row |
@@ -126,7 +135,13 @@ fails the HTTP request. Existing `alert:*` events are untouched.
 - Tabs: Pending approvals, Approved passes, Currently away, Overdue, and
   *History & filters* (`ALL` / `REJECTED` / `CANCELLED` / `RETURNED`).
 - Pending rows open a decision modal with the request details, an optional
-  decision note (≤ 500 chars) and Approve / Reject buttons.
+  decision note (≤ 500 chars) and Approve / Reject buttons. Approving notifies
+  the student and activates the rotating QR pass on their phone.
+- *Gate check* opens the rotating QR gate desk (enrolled campus device, camera
+  scan / QR photo upload / payload paste, mandatory ID/photo check, HMAC-signed
+  single-use challenge). Approved and away rows also expose an audited manual
+  override with an offline queue; static `HG-XXXXXX` matching and the legacy
+  gate endpoints are gone. See `docs/QR_GATE_PASS.md`.
 
 **Flutter student app** (`lib/screens/leave_status_screen.dart`,
 `lib/services/socket.dart`, `lib/screens/leave_apply_screen.dart`)
@@ -137,6 +152,11 @@ fails the HTTP request. Existing `alert:*` events are untouched.
 - Cancel is offered only while `SUBMITTED` (`LeaveRequest.canCancel`).
 - The date picker starts at today and the form refuses a past departure
   before submitting.
+- The gate pass screen (`lib/screens/gate_pass_qr_screen.dart`) renders only the
+  fresh rotating `passToken` QR, refreshes before expiry, hides expired codes,
+  treats `pass_closed` as closed, keeps `OVERDUE` return passes accessible, and
+  shows outage guidance (ID + audited manual override; return is never
+  blocked). No static pass is cached on the device.
 
 ---
 
@@ -148,13 +168,16 @@ fails the HTTP request. Existing `alert:*` events are untouched.
 cd backend
 npm run test:db:up          # Postgres 16 + Redis 7 on 5432/6379 (test DB)
 npm test                    # includes tests/leaves.test.ts (27 cases)
+npx vitest run tests/gate-pass.test.ts   # 15 QR gate-pass security cases
 npm run test:db:down        # optional: delete the throwaway volumes
 ```
 
 `tests/leaves.test.ts` covers: creation + required fields, unknown type, past
 departure, inverted dates, reason length, ownership on cancel, double
 decisions (409), role isolation (student→warden routes, warden→student
-routes, 401/403), list filters, and realtime fan-out/isolation.
+routes, 401/403), list filters, legacy gate routes returning 410, and realtime
+fan-out/isolation. `tests/gate-pass.test.ts` covers the rotating QR gate
+contract described in `docs/QR_GATE_PASS.md`.
 
 ### Manual flow (seeded environment)
 

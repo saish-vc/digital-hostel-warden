@@ -91,6 +91,51 @@ export function clearSession(): void {
   localStorage.removeItem(USER_KEY);
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** True when the request never reached the server (outage / browser offline). */
+export function isNetworkError(error: unknown): boolean {
+  return !(error instanceof ApiError);
+}
+
+/**
+ * Errors where an offline override should be queued / kept for retry:
+ * a failed fetch, auth/session interruption, timeout, rate limit, or any 5xx.
+ * A 401 is retryable for an already-queued event (preserve it), but the online
+ * override dialog still surfaces it as an auth error rather than queueing a
+ * brand-new event.
+ */
+export function isTransientGateError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return (
+    error.status === 401 ||
+    error.status === 408 ||
+    error.status === 429 ||
+    error.status >= 500
+  );
+}
+
+/**
+ * Outage-class errors that justify queueing a brand-new override offline.
+ * Unlike isTransientGateError, a 401 is NOT queueable here: it means the
+ * session must be renewed, not that the gate movement should be stored as an
+ * offline event.
+ */
+export function isOfflineOutage(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return error.status === 408 || error.status === 429 || error.status >= 500;
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
 
@@ -105,13 +150,15 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let code: string | null = null;
     try {
-      const body = (await response.json()) as { error?: string };
+      const body = (await response.json()) as { error?: string; code?: string };
       if (body.error) message = body.error;
+      if (typeof body.code === 'string' && body.code) code = body.code;
     } catch {
       // Response was not JSON; keep the status-based message.
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, code);
   }
 
   return (await response.json()) as T;
@@ -225,11 +272,11 @@ export interface LeaveRequest {
   actualReturn: string | null;
   status: 'SUBMITTED' | 'APPROVED' | 'REJECTED' | 'DEPARTED' | 'RETURNED' | 'OVERDUE' | 'CANCELLED' | string;
   parentConsent: boolean;
-  gatePassCode: string | null;
-  gatePassQr: string | null;
   reviewedBy: string | null;
   reviewedAt: string | null;
   reviewRemarks: string | null;
+  lateReturn: boolean;
+  lateReturnMinutes: number | null;
   createdAt: string;
   student: LeaveStudent;
   reviewer?: LeaveReviewer | null;
@@ -293,18 +340,97 @@ export function reviewLeave(
   });
 }
 
-export function recordGateDeparture(
-  leaveId: string,
-  gatePassCode?: string,
-): Promise<LeaveRequest> {
-  return api<LeaveRequest>(`/leaves/${leaveId}/gate-departure`, {
+// ---------------------------------------------------------------------------
+// Rotating QR gate verification (hgpass://v1/...)
+// ---------------------------------------------------------------------------
+
+export interface GateDeviceEnrollment {
+  deviceId: string;
+  /** Returned once at enrollment; stored client-side and never shown again. */
+  deviceSecret: string;
+  campusId: string;
+  label: string;
+  algorithm: string;
+  createdAt: string;
+}
+
+export interface GateDevice {
+  id: string;
+  campusId: string;
+  label: string;
+  status: 'ACTIVE' | 'REVOKED' | string;
+  lastSeenAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface GateChallenge {
+  challengeId: string;
+  nonce: string;
+  expiresAt: string;
+  algorithm: string;
+  messageTemplate: string;
+}
+
+export interface GateVerifyResult {
+  result: 'ACCEPTED';
+  purpose: 'EXIT' | 'RETURN';
+  lateReturn: boolean;
+  lateReturnMinutes: number | null;
+  offlineFallback?: boolean;
+  leave: LeaveRequest;
+}
+
+export interface GateOverrideRequest {
+  leaveId: string;
+  direction: 'EXIT' | 'RETURN';
+  reason: string;
+  identityVerified: boolean;
+  offlineFallback?: boolean;
+  occurredAt?: string;
+  clientEventId?: string;
+}
+
+export function enrollGateDevice(label: string): Promise<GateDeviceEnrollment> {
+  return api<GateDeviceEnrollment>('/gate/devices', {
     method: 'POST',
-    body: JSON.stringify({ gatePassCode }),
+    body: JSON.stringify({ label }),
   });
 }
 
-export function recordGateReturn(leaveId: string): Promise<LeaveRequest> {
-  return api<LeaveRequest>(`/leaves/${leaveId}/gate-return`, {
+export function listGateDevices(): Promise<GateDevice[]> {
+  return api<GateDevice[]>('/gate/devices');
+}
+
+export function revokeGateDevice(deviceId: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/gate/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function createGateChallenge(deviceId: string): Promise<GateChallenge> {
+  return api<GateChallenge>('/gate/challenge', {
     method: 'POST',
+    body: JSON.stringify({ deviceId }),
+  });
+}
+
+export function verifyGateQr(input: {
+  token: string;
+  deviceId: string;
+  challengeId: string;
+  signature: string;
+  identityVerified: boolean;
+}): Promise<GateVerifyResult> {
+  return api<GateVerifyResult>('/gate/verify', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function manualGateOverride(request: GateOverrideRequest): Promise<GateVerifyResult> {
+  return api<GateVerifyResult>('/gate/override', {
+    method: 'POST',
+    body: JSON.stringify(request),
   });
 }

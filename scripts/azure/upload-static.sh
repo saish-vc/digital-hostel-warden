@@ -3,7 +3,13 @@
 # Upload a built static bundle to the Azure Storage static website.
 # =============================================================================
 # Usage:
-#   scripts/azure/upload-static.sh <storage-account> <source-dir> [prefix]
+#   scripts/azure/upload-static.sh <storage-account> <source-dir> [prefix] [prune]
+#
+# `prune` is an optional path relative to `prefix` whose remote blobs are
+# deleted when they are no longer present locally. Use `assets` for the
+# dashboard (never prune the root, which also holds /student/ and /downloads/)
+# and `.` for the /student/ prefix. Leave empty to keep existing blobs, e.g.
+# for /downloads/ where old APKs may be intentionally kept when build_apks=false.
 #
 # Why not `az storage blob upload-batch`? It applies one content type to every
 # file. The dashboard/Flutter bundles need text/html, text/javascript,
@@ -12,9 +18,10 @@
 # =============================================================================
 set -euo pipefail
 
-account="${1:?usage: upload-static.sh <storage-account> <source-dir> [prefix]}"
-src="${2:?usage: upload-static.sh <storage-account> <source-dir> [prefix]}"
+account="${1:?usage: upload-static.sh <storage-account> <source-dir> [prefix] [prune]}"
+src="${2:?usage: upload-static.sh <storage-account> <source-dir> [prefix] [prune]}"
 prefix="${3:-}"
+prune="${4:-}"
 
 src="${src%/}"
 prefix="${prefix#/}"
@@ -28,6 +35,7 @@ if [[ ! -d "$src" ]]; then
 fi
 
 uploaded=0
+uploaded_names=()
 while IFS= read -r -d '' file; do
   rel="${file#"$src"/}"
   name="${prefix}${rel}"
@@ -69,7 +77,55 @@ while IFS= read -r -d '' file; do
     --only-show-errors >/dev/null
 
   uploaded=$((uploaded + 1))
+  uploaded_names+=("$name")
   echo "uploaded $name"
 done < <(find "$src" -type f -print0)
+
+if [[ -n "$prune" ]]; then
+  if [[ "$prune" == "." ]]; then
+    if [[ -z "$prefix" ]]; then
+      echo "refusing to prune the entire \$web root; pass a subdirectory" >&2
+      exit 1
+    fi
+    prune_prefix="$prefix"
+  else
+    prune_prefix="${prefix}${prune%/}/"
+  fi
+
+  declare -A uploaded_set=()
+  for name in "${uploaded_names[@]}"; do
+    uploaded_set["$name"]=1
+  done
+
+  # Only delete blobs under the explicitly scoped prune prefix. If the remote
+  # listing fails, abort before deleting anything.
+  remote_names="$(
+    az storage blob list \
+      --account-name "$account" \
+      --auth-mode login \
+      --container-name '$web' \
+      --prefix "$prune_prefix" \
+      --query "[].name" \
+      -o tsv \
+      --only-show-errors
+  )"
+
+  deleted=0
+  while IFS= read -r remote; do
+    [[ -z "$remote" ]] && continue
+    if [[ -z "${uploaded_set[$remote]+x}" ]]; then
+      az storage blob delete \
+        --account-name "$account" \
+        --auth-mode login \
+        --container-name '$web' \
+        --name "$remote" \
+        --only-show-errors >/dev/null
+      deleted=$((deleted + 1))
+      echo "deleted stale $remote"
+    fi
+  done <<< "$remote_names"
+
+  echo "pruned $deleted stale blob(s) under ${prune_prefix}"
+fi
 
 echo "uploaded $uploaded file(s) from $src to $account/\$web/${prefix}"
