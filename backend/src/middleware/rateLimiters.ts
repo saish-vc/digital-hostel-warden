@@ -262,6 +262,38 @@ export const gateQrLimiter = rateLimit({
 });
 
 /**
+ * Deterministic voice-to-leave draft limiter - configurable requests / 60s /
+ * STUDENT. `AI_DRAFT_RATE_LIMIT_PER_MINUTE` defaults to 10; `0` disables only
+ * this bucket. Mounted after authenticate+requireRole('STUDENT') so the key is
+ * the verified student id. Shares the fail-open Redis store: an outage allows
+ * the request through and the manual form is always available as a fallback.
+ */
+export function leaveDraftRateLimitPerMinute(): number {
+  const raw = process.env.AI_DRAFT_RATE_LIMIT_PER_MINUTE;
+  if (raw === undefined || raw.trim() === '') return 10;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 10;
+  return Math.min(10_000, Math.max(0, Math.floor(parsed)));
+}
+
+export const leaveDraftLimiter = rateLimit({
+  ...baseOptions(60_000, 10, 'rl:ai-draft'),
+  limit: () => leaveDraftRateLimitPerMinute() || 10,
+  keyGenerator: (req) =>
+    req.user?.id ?? ipKeyGenerator(req.ip ?? '127.0.0.1'),
+  skip: () =>
+    !isRateLimitingEnabled() || leaveDraftRateLimitPerMinute() === 0,
+  handler: (_req, res) => {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      error: 'Too many voice draft requests. Please type the form instead.',
+      code: 'rate_limited',
+      retryAfter: 60,
+    });
+  },
+});
+
+/**
  * Socket.IO handshake limiter - >10 sockets / minute / IP -> rejected
  * before the connect middleware chain continues ("too many connections").
  *

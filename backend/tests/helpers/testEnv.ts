@@ -97,6 +97,11 @@ process.env.JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN ?? '1h';
 process.env.PARENT_APP_ENABLED = 'true';
 process.env.PARENT_BCRYPT_COST = '4';
 
+// Deterministic voice-to-leave draft (M2A) is enabled for tests by default;
+// individual tests flip AI_VOICE_ENABLED to exercise the disabled kill switch.
+process.env.AI_VOICE_ENABLED = 'true';
+process.env.AI_DRAFT_RATE_LIMIT_PER_MINUTE = '10';
+
 // Forced, not defaulted: escalation tests measure real wall-clock behaviour
 // and a stray 60000 from the shell would turn a 60s suite into a 10min one.
 process.env.ESCALATION_DELAY_MS = '500';

@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../services/api.dart';
+import '../services/app_shortcuts.dart';
 import '../services/location.dart';
 import 'confirmation_screen.dart';
+import 'leave_apply_screen.dart';
 import 'leave_status_screen.dart';
 import 'login_screen.dart';
 import 'parent_access_screen.dart';
@@ -21,6 +25,41 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _sending = false;
   _LocationStatus _locationStatus = _LocationStatus.ready;
   String _selectedType = 'Medical';
+  late final Future<void> Function(ShortcutAction) _shortcutHandler;
+
+  @override
+  void initState() {
+    super.initState();
+    _shortcutHandler = _handleShortcut;
+    AppShortcuts.instance.attachHandler(_shortcutHandler);
+    unawaited(AppShortcuts.instance.registerSignedIn());
+  }
+
+  @override
+  void dispose() {
+    AppShortcuts.instance.detachHandler(_shortcutHandler);
+    super.dispose();
+  }
+
+  Future<void> _handleShortcut(ShortcutAction action) async {
+    final navigator = AppShortcuts.instance.navigatorKey.currentState;
+    if (navigator == null || !mounted) return;
+
+    switch (action) {
+      case ShortcutAction.newLeave:
+        await navigator.push(
+          MaterialPageRoute(builder: (_) => const LeaveApplyScreen()),
+        );
+      case ShortcutAction.showGatePass:
+        // The status screen resolves the live pass from the server; it never
+        // receives or displays a cached token.
+        await navigator.push(
+          MaterialPageRoute(
+            builder: (_) => const LeaveStatusScreen(openActivePass: true),
+          ),
+        );
+    }
+  }
 
   Future<void> _sendSos() async {
     setState(() {
@@ -112,6 +151,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _logout() async {
     await ApiService.logout();
+    // Launcher shortcuts are only meaningful for a signed-in student.
+    await AppShortcuts.instance.clearSignedOut();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const LoginScreen()),

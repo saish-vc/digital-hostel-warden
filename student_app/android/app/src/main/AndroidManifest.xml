@@ -3,6 +3,9 @@
     <!-- Location is captured once, at SOS time. No background location. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <!-- Optional voice-to-leave draft: microphone is used only while the student
+         is on the "Speak to fill" sheet and taps Done/Cancel. No background audio. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- Release builds block cleartext traffic; debug builds override the
          network security config to allow http://10.0.2.2 for local dev. -->
     <application
@@ -49,6 +52,11 @@
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- Android 11+ package visibility for the OS speech recognizer used
+             by the optional "Speak to fill" flow. -->
+        <intent>
+            <action android:name="android.speech.RecognitionService"/>
         </intent>
     </queries>
 </manifest>

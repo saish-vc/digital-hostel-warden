@@ -33,6 +33,7 @@ import leaveRoutes from './routes/leave.routes';
 import gateRoutes from './routes/gate.routes';
 import parentRoutes from './routes/parent.routes';
 import studentRoutes from './routes/student.routes';
+import aiRoutes from './routes/ai.routes';
 
 export interface AppBundle {
   app: express.Express;
@@ -186,6 +187,14 @@ export function createApp(): AppBundle {
     }),
   );
 
+  // -- 4b. Never cache /ai responses -----------------------------------------
+  // Set before body parsing and the global limiter so even malformed JSON,
+  // 413s, or a global 429 carry no-store, not just responses from the router.
+  app.use('/ai', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   // -- 5. Body size limit ----------------------------------------------------
   // SOS payloads are < 500 bytes. Anything approaching 10kb is either a bug
   // or an attack; express.json throws entity.too.large -> 413 below.
@@ -317,6 +326,11 @@ export function createApp(): AppBundle {
   // existing tests use /leaves; the leave-approval API contract names /leave.
   app.use('/leave', leaveRoutes);
   app.use('/gate', gateRoutes);
+
+  // Optional voice/assist surface. Deterministic M2A draft parsing is always
+  // available in dev/test; production opts in with AI_VOICE_ENABLED=true and
+  // can disable it at runtime via the same env flag.
+  app.use('/ai', aiRoutes);
 
   // Guardian surface. OFF by default in production (src/config/features.ts):
   // an institution must opt in before any parent route exists at all.

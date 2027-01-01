@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../config.dart';
+import '../models/leave_draft.dart';
 import 'session_store.dart';
 
 class ApiException implements Exception {
@@ -248,6 +249,45 @@ class ApiService {
       }
     }
     return _send('POST', '/leaves/$leaveId/emergency', body: payload);
+  }
+
+  // ---------------------------------------------------------------------
+  // Deterministic voice-to-leave draft (M2A, zero-cost)
+  // ---------------------------------------------------------------------
+
+  /// Whether the server currently offers the voice draft surface. Any error
+  /// (old server, network, flag off) simply hides the mic button; the manual
+  /// form stays fully usable.
+  static Future<bool> aiVoiceDraftCapability() async {
+    try {
+      final body = await _send('GET', '/ai/capabilities');
+      return body['voiceLeaveDraft'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Sends only the transcript, locale, local reference time and timezone
+  /// offset. No profile, contact list, medical or location data is attached.
+  /// The response is a draft; the student reviews it and submits separately
+  /// through [createLeave].
+  static Future<LeaveDraft> draftLeave({
+    required String transcript,
+    required String locale,
+    required DateTime referenceNow,
+    required int timezoneOffsetMinutes,
+  }) async {
+    final body = await _send(
+      'POST',
+      '/ai/leave-draft',
+      body: {
+        'transcript': transcript,
+        'locale': locale,
+        'referenceNow': referenceNow.toUtc().toIso8601String(),
+        'timezoneOffsetMinutes': timezoneOffsetMinutes,
+      },
+    );
+    return LeaveDraft.fromJson(body);
   }
 
   // ---------------------------------------------------------------------

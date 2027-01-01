@@ -33,6 +33,7 @@ The router is mounted twice — `app.use('/leaves', leaveRoutes)` and
 | Approve | `PATCH /leaves/:id/approve` `{decisionNote?}` | WARDEN |
 | Reject | `PATCH /leaves/:id/reject` `{decisionNote?}` | WARDEN |
 | QR gate devices / challenge / verify / override / audit | `/gate/*` (see `docs/QR_GATE_PASS.md`) | WARDEN |
+| Voice draft capability / draft | `GET /ai/capabilities`, `POST /ai/leave-draft` (deterministic, no DB writes; see `docs/STUDENT_VOICE_ASSISTANT.md`) | Authenticated / STUDENT |
 | Legacy gate exit (retired) | `POST /leaves/:id/gate-departure` → **410** `qr_verification_required` | WARDEN |
 | Legacy gate return (retired) | `POST /leaves/:id/gate-return` → **410** `qr_verification_required` | WARDEN |
 

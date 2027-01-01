@@ -5,8 +5,11 @@ import 'config.dart';
 import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 import 'services/api.dart';
+import 'services/app_shortcuts.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
   if (kReleaseMode &&
       (!AppConfig.hasApiBase || !AppConfig.apiBase.startsWith('https://'))) {
     throw StateError(
@@ -14,6 +17,11 @@ void main() {
       '(cleartext traffic is blocked).',
     );
   }
+
+  // Listen for Android launcher shortcuts before the first frame so a cold
+  // launch via shortcut is queued and handled once the student is signed in.
+  await AppShortcuts.instance.initialize();
+
   runApp(const StudentApp());
 }
 
@@ -24,6 +32,7 @@ class StudentApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Hostel SOS',
+      navigatorKey: AppShortcuts.instance.navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,

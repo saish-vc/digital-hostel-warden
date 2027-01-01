@@ -9,7 +9,12 @@ import 'leave_apply_screen.dart';
 /// Student's leave history: every request with its status, plus the entry
 /// points to apply for a new leave and to open an approved gate pass.
 class LeaveStatusScreen extends StatefulWidget {
-  const LeaveStatusScreen({super.key});
+  const LeaveStatusScreen({super.key, this.openActivePass = false});
+
+  /// When true (launcher shortcut "Show gate pass"), load the list once and
+  /// open the live server-issued pass if one is active, or show a clear
+  /// notice on this screen when there is none.
+  final bool openActivePass;
 
   @override
   State<LeaveStatusScreen> createState() => _LeaveStatusScreenState();
@@ -19,6 +24,8 @@ class _LeaveStatusScreenState extends State<LeaveStatusScreen> {
   bool _loading = true;
   String? _error;
   List<LeaveRequest> _leaves = const [];
+  bool _shortcutPassHandled = false;
+  String? _notice;
 
   @override
   void initState() {
@@ -61,11 +68,13 @@ class _LeaveStatusScreenState extends State<LeaveStatusScreen> {
     try {
       final rows = await ApiService.myLeaves();
       if (!mounted) return;
+      final leaves = rows.map(LeaveRequest.fromJson).toList(growable: false);
       setState(() {
-        _leaves = rows.map(LeaveRequest.fromJson).toList(growable: false);
+        _leaves = leaves;
         _loading = false;
         _error = null;
       });
+      _maybeOpenShortcutPass(leaves);
     } on ApiException catch (error) {
       if (!mounted || silent) return;
       setState(() {
@@ -79,6 +88,44 @@ class _LeaveStatusScreenState extends State<LeaveStatusScreen> {
         _loading = false;
       });
     }
+  }
+
+  void _maybeOpenShortcutPass(List<LeaveRequest> leaves) {
+    if (!widget.openActivePass || _shortcutPassHandled) return;
+    _shortcutPassHandled = true;
+
+    final active = _preferredActivePass(leaves);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (active != null) {
+        _openPass(active);
+      } else {
+        _showNoActivePassNotice();
+      }
+    });
+  }
+
+  LeaveRequest? _preferredActivePass(List<LeaveRequest> leaves) {
+    final active = leaves.where((leave) => leave.hasActivePass).toList(growable: false);
+    if (active.isEmpty) return null;
+    // Prefer the pass for a student who is currently away, then approved.
+    for (final status in const ['DEPARTED', 'OVERDUE', 'APPROVED']) {
+      for (final leave in active) {
+        if (leave.status == status) return leave;
+      }
+    }
+    return active.first;
+  }
+
+  void _showNoActivePassNotice() {
+    if (!mounted) return;
+    const message =
+        'No active gate pass right now. A pass appears here once a warden '
+        'approves your leave request.';
+    setState(() => _notice = message);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('No active gate pass right now.')),
+    );
   }
 
   Future<void> _openApply() async {
@@ -165,7 +212,43 @@ class _LeaveStatusScreenState extends State<LeaveStatusScreen> {
         icon: const Icon(Icons.add),
         label: const Text('Apply for leave'),
       ),
-      body: SafeArea(child: _body()),
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (_notice != null) _noticeBanner(),
+            Expanded(child: _body()),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _noticeBanner() {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.amber.withValues(alpha: 0.55)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.info_outline, color: Colors.amber, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _notice!,
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ),
+          IconButton(
+            onPressed: () => setState(() => _notice = null),
+            icon: const Icon(Icons.close, size: 18, color: Colors.white54),
+            tooltip: 'Dismiss',
+          ),
+        ],
+      ),
     );
   }
 

@@ -16,11 +16,9 @@ import {
   GateServiceError,
   issueGatePass,
 } from '../services/gate-verification.service';
+import { VALID_LEAVE_TYPES, type LeaveType } from '../config/leave';
 
 const router = Router();
-
-const VALID_LEAVE_TYPES = ['DAY_OUTING', 'NIGHT_OUT', 'HOME_VISIT', 'MEDICAL'] as const;
-type LeaveType = (typeof VALID_LEAVE_TYPES)[number];
 
 const studentSelect = {
   id: true,
