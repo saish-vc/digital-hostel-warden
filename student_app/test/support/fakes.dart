@@ -7,8 +7,12 @@ import 'package:student_app/services/speech_engine.dart';
 class FakeSpeechEngine implements SpeechEngine {
   bool available = true;
   Object? initializeError;
+  Object? chooseLocaleError;
   Object? startError;
   String? startErrorCode;
+  Object? stopError;
+  Object? cancelError;
+  Object? releaseError;
   String? localeToReturn;
 
   bool listening = false;
@@ -39,6 +43,7 @@ class FakeSpeechEngine implements SpeechEngine {
   @override
   Future<String?> chooseLocaleId(String preferredLocaleId) async {
     lastPreferredLocale = preferredLocaleId;
+    if (chooseLocaleError != null) throw chooseLocaleError!;
     return localeToReturn;
   }
 
@@ -68,17 +73,20 @@ class FakeSpeechEngine implements SpeechEngine {
   Future<void> stop() async {
     stopCalls++;
     listening = false;
+    if (stopError != null) throw stopError!;
   }
 
   @override
   Future<void> cancel() async {
     cancelCalls++;
     listening = false;
+    if (cancelError != null) throw cancelError!;
   }
 
   @override
   Future<void> release() async {
     releaseCalls++;
+    if (releaseError != null) throw releaseError!;
   }
 
   void emitResult(String transcript) => _onResult?.call(transcript);

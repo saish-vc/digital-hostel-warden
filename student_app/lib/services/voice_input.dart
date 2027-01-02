@@ -172,6 +172,7 @@ class VoiceInput {
           fallbackLanguageCode: fallbackLanguageCode,
         );
       }
+      _onListeningChanged?.call(false);
       onError('Could not start voice input. Please fill the form manually.');
       return false;
     }
@@ -200,6 +201,7 @@ class VoiceInput {
     final ready = await _initializeEngine(fallback);
     if (!ready) {
       _engine = fallback;
+      _onListeningChanged?.call(false);
       _onError?.call(
         'Speech recognition is not available on this phone. '
         'Please fill the form manually.',
@@ -227,6 +229,7 @@ class VoiceInput {
       _handleErrorCode(_normalizeStartError(error.code));
       return false;
     } catch (_) {
+      _onListeningChanged?.call(false);
       _onError
           ?.call('Could not start voice input. Please fill the form manually.');
       return false;

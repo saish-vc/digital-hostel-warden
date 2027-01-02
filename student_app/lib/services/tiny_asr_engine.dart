@@ -10,16 +10,22 @@ import 'speech_engine.dart';
 /// the final text arrive as method calls on the same channel; nothing is sent
 /// over the network by this class.
 class TinyAsrEngine implements SpeechEngine {
-  TinyAsrEngine({MethodChannel? channel})
-      : _channel = channel ?? const MethodChannel(channelName);
+  TinyAsrEngine({
+    MethodChannel? channel,
+    Duration startTimeout = const Duration(seconds: 20),
+    Duration stopTimeout = const Duration(seconds: 12),
+    Duration availabilityTimeout = const Duration(seconds: 5),
+  })  : _channel = channel ?? const MethodChannel(channelName),
+        _startTimeout = startTimeout,
+        _stopTimeout = stopTimeout,
+        _availabilityTimeout = availabilityTimeout;
 
   static const String channelName = 'hostelguard/tiny_asr';
 
-  static const Duration _stopTimeout = Duration(seconds: 12);
-  static const Duration _startTimeout = Duration(seconds: 20);
-  static const Duration _availabilityTimeout = Duration(seconds: 5);
-
   final MethodChannel _channel;
+  final Duration _startTimeout;
+  final Duration _stopTimeout;
+  final Duration _availabilityTimeout;
 
   bool _handlerInstalled = false;
   bool _active = false;
@@ -70,9 +76,28 @@ class TinyAsrEngine implements SpeechEngine {
     String? localeId,
     String? fallbackLanguageCode,
   }) async {
-    _ensureHandler();
-
     final gen = ++_generation;
+
+    // Starting a new capture replaces any previous one, including a start that
+    // is still waiting for the microphone permission result. Tell the native
+    // side to cancel it and drop its callbacks before attaching the new ones.
+    if (_active) {
+      _completeStop();
+      _stopCompleter = null;
+      _clearCallbacks();
+      _active = false;
+      _listening = false;
+      try {
+        await _channel.invokeMethod<void>('cancel');
+      } catch (_) {
+        // Native start below will replace/cancel the old session as well.
+      }
+    }
+    if (gen != _generation) {
+      throw const SpeechEngineStartException('cancelled');
+    }
+
+    _ensureHandler();
     _cancelRequested = false;
     _active = true;
     _listening = false;
@@ -132,9 +157,9 @@ class TinyAsrEngine implements SpeechEngine {
     if (!_active || !_listening) return;
     final completer = _stopCompleter ??= Completer<void>();
     try {
-      await _channel.invokeMethod<void>('stop');
+      await _channel.invokeMethod<void>('stop').timeout(_availabilityTimeout);
     } catch (_) {
-      _completeStop();
+      await _abortStop();
       return;
     }
     if (!_active || completer.isCompleted) return;
@@ -145,8 +170,14 @@ class TinyAsrEngine implements SpeechEngine {
     } on TimeoutException {
       // Stop waiting and make sure the native capture is released; the sheet
       // keeps any partial text it already showed.
-      await cancel();
+      await _abortStop();
     }
+  }
+
+  Future<void> _abortStop() async {
+    final onListeningChanged = _onListeningChanged;
+    await cancel();
+    onListeningChanged?.call(false);
   }
 
   @override
@@ -161,9 +192,10 @@ class TinyAsrEngine implements SpeechEngine {
     _clearCallbacks();
     if (!wasActive || !_handlerInstalled) return;
     try {
-      await _channel.invokeMethod<void>('cancel');
+      await _channel.invokeMethod<void>('cancel').timeout(_availabilityTimeout);
     } catch (_) {
-      // Best effort; the session is already ignored on the Dart side.
+      // Best effort; the session is already ignored on the Dart side and the
+      // timeout guarantees closing the sheet can never hang.
     }
   }
 
@@ -178,7 +210,9 @@ class TinyAsrEngine implements SpeechEngine {
     _clearCallbacks();
     if (!_handlerInstalled) return;
     try {
-      await _channel.invokeMethod<void>('release');
+      await _channel
+          .invokeMethod<void>('release')
+          .timeout(_availabilityTimeout);
     } catch (_) {
       // Best effort; unloading the model must never block closing the sheet.
     } finally {
