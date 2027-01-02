@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 
 import '../services/voice_input.dart';
 
-/// Modal sheet that captures one spoken utterance using the Android OS speech
-/// recognizer and returns the transcript string (or null when cancelled).
+/// Modal sheet that captures one spoken utterance using the on-device TinyASR
+/// engine (with Android OS speech recognition as fallback) and returns the
+/// transcript string (or null when cancelled).
 ///
-/// The transcript stays on this screen until the caller sends it to the
-/// backend draft endpoint. Nothing is saved or submitted from here.
+/// Audio is processed only on the phone. The transcript stays on this screen
+/// until the caller sends it to the backend draft endpoint. Nothing is saved or
+/// submitted from here.
 class VoiceListenSheet extends StatefulWidget {
   const VoiceListenSheet({super.key, required this.voice});
 
@@ -34,8 +36,14 @@ class _VoiceListenSheetState extends State<VoiceListenSheet> {
 
   @override
   void dispose() {
-    unawaited(widget.voice.cancel());
+    final voice = widget.voice;
+    unawaited(_closeVoice(voice));
     super.dispose();
+  }
+
+  Future<void> _closeVoice(VoiceInput voice) async {
+    await voice.cancel();
+    await voice.release();
   }
 
   Future<void> _start() async {
@@ -246,8 +254,8 @@ class _VoiceListenSheetState extends State<VoiceListenSheet> {
             ),
             const SizedBox(height: 10),
             const Text(
-              'Only your words are sent to fill the form. Nothing is submitted '
-              'until you review it and tap Submit.',
+              'Audio stays on this phone. Only your words are sent to fill the '
+              'form. Nothing is submitted until you review it and tap Submit.',
               style: TextStyle(color: Colors.white38, fontSize: 11),
             ),
           ],

@@ -10,8 +10,9 @@ import {
 /**
  * Deterministic, zero-cost voice-to-leave draft parser (M2A).
  *
- * The phone's OS speech recognizer produces a transcript; this module turns
- * that transcript into a *draft* for the existing leave form. It intentionally
+ * The phone's on-device speech recognizer (TinyASR, with the Android OS speech
+ * recognizer as fallback) produces a transcript; this module turns that
+ * transcript into a *draft* for the existing leave form. It intentionally
  * uses rules instead of an LLM:
  *   - no external service, no API key, no per-request cost;
  *   - predictable, testable date/time handling;

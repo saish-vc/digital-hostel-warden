@@ -51,6 +51,12 @@ android {
             signingConfig = releaseConfig ?: signingConfigs.getByName("debug")
         }
     }
+
+    // Bundle the TinyASR speech packs and Silero VAD uncompressed so the native
+    // loader can map them directly from the APK (no second copy on the device).
+    androidResources {
+        noCompress += listOf("tzf", "onnx")
+    }
 }
 
 kotlin {

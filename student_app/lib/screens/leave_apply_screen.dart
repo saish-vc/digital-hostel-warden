@@ -38,7 +38,7 @@ class LeaveApplyScreen extends StatefulWidget {
     this.submitLeave,
   });
 
-  /// Injectable for tests; production uses the OS speech recognizer wrapper.
+  /// Injectable for tests; production uses on-device TinyASR with OS fallback.
   final VoiceInput? voice;
 
   /// Injectable for widget tests; production uses [ApiService].

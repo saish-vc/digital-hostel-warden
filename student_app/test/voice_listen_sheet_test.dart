@@ -57,7 +57,9 @@ Future<SheetOutcome> openSheet(WidgetTester tester, VoiceInput voice) async {
 }
 
 void main() {
-  testAndroidWidget('shows unavailable error and Try again succeeds after retry', (tester) async {
+  testAndroidWidget(
+      'shows unavailable error and Try again succeeds after retry',
+      (tester) async {
     final speech = FakeSpeechToText()..available = false;
     final voice = VoiceInput(speech: speech);
     final outcome = await openSheet(tester, voice);
@@ -87,7 +89,9 @@ void main() {
     expect(speech.cancelCalls, greaterThanOrEqualTo(1));
   });
 
-  testAndroidWidget('captures transcript and returns it only after Use this draft', (tester) async {
+  testAndroidWidget(
+      'captures transcript and returns it only after Use this draft',
+      (tester) async {
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
     final outcome = await openSheet(tester, voice);
@@ -98,7 +102,8 @@ void main() {
     expect(find.text('Done'), findsOneWidget);
     expect(find.text('Use this draft'), findsNothing);
 
-    speech.emitWords('Medical leave tomorrow 9 am to 6 pm going to Pune for fever');
+    speech.emitWords(
+        'Medical leave tomorrow 9 am to 6 pm going to Pune for fever');
     await tester.pump();
     expect(
       find.text('Medical leave tomorrow 9 am to 6 pm going to Pune for fever'),
@@ -121,7 +126,9 @@ void main() {
     expect(find.byType(VoiceListenSheet), findsNothing);
   });
 
-  testAndroidWidget('Done with no speech shows a helpful error and Try again restarts', (tester) async {
+  testAndroidWidget(
+      'Done with no speech shows a helpful error and Try again restarts',
+      (tester) async {
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
     final outcome = await openSheet(tester, voice);
@@ -151,14 +158,16 @@ void main() {
     expect(outcome.result, 'Home visit tomorrow');
   });
 
-  testAndroidWidget('speech error is shown when no transcript exists', (tester) async {
+  testAndroidWidget('speech error is shown when no transcript exists',
+      (tester) async {
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
     await openSheet(tester, voice);
 
     speech.emitError('error_permission');
     await tester.pumpAndSettle();
-    expect(find.textContaining('Microphone permission is needed'), findsOneWidget);
+    expect(
+        find.textContaining('Microphone permission is needed'), findsOneWidget);
     expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Use this draft'), findsNothing);
 
@@ -167,10 +176,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(speech.listenCalls, 2);
     expect(find.text('Done'), findsOneWidget);
-    expect(find.textContaining('Microphone permission is needed'), findsNothing);
+    expect(
+        find.textContaining('Microphone permission is needed'), findsNothing);
   });
 
-  testAndroidWidget('partial transcript survives a later error and can still be used', (tester) async {
+  testAndroidWidget(
+      'partial transcript survives a later error and can still be used',
+      (tester) async {
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
     final outcome = await openSheet(tester, voice);
@@ -189,7 +201,8 @@ void main() {
     expect(outcome.result, 'Medical leave tomorrow');
   });
 
-  testAndroidWidget('listen() failure shows fallback error and does not hang', (tester) async {
+  testAndroidWidget('listen() failure shows fallback error and does not hang',
+      (tester) async {
     final speech = FakeSpeechToText()..listenError = StateError('boom');
     final voice = VoiceInput(speech: speech);
     await openSheet(tester, voice);
@@ -200,7 +213,8 @@ void main() {
     expect(find.text('Use this draft'), findsNothing);
   });
 
-  testAndroidWidget('unsupported platform shows unavailable fallback', (tester) async {
+  testAndroidWidget('unsupported platform shows unavailable fallback',
+      (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
@@ -211,8 +225,10 @@ void main() {
     expect(speech.listenCalls, 0);
   });
 
-  testAndroidWidget('uses Hindi speech locale when device language is Hindi', (tester) async {
-    tester.binding.platformDispatcher.localeTestValue = const Locale('hi', 'IN');
+  testAndroidWidget('uses Hindi speech locale when device language is Hindi',
+      (tester) async {
+    tester.binding.platformDispatcher.localeTestValue =
+        const Locale('hi', 'IN');
     addTearDown(tester.binding.platformDispatcher.clearLocaleTestValue);
 
     final speech = FakeSpeechToText();
@@ -230,7 +246,8 @@ void main() {
     expect(voice.transcript, 'कल मेडिकल छुट्टी');
   });
 
-  testAndroidWidget('Cancel while listening cancels the recognizer', (tester) async {
+  testAndroidWidget('Cancel while listening cancels the recognizer',
+      (tester) async {
     final speech = FakeSpeechToText();
     final voice = VoiceInput(speech: speech);
     final outcome = await openSheet(tester, voice);
@@ -241,5 +258,64 @@ void main() {
     expect(outcome.closed, isTrue);
     expect(outcome.result, isNull);
     expect(speech.cancelCalls, greaterThanOrEqualTo(1));
+  });
+
+  testAndroidWidget(
+      'uses TinyASR primary, shows partials, and releases on close',
+      (tester) async {
+    final primary = FakeSpeechEngine()..localeToReturn = 'en_IN';
+    final fallback = FakeSpeechEngine()..localeToReturn = 'en_IN';
+    final voice = VoiceInput(primary: primary, fallback: fallback);
+    final outcome = await openSheet(tester, voice);
+
+    expect(primary.initializeCalls, 1);
+    expect(fallback.initializeCalls, 0);
+    expect(primary.startCalls, 1);
+    expect(primary.lastLocaleId, 'en_IN');
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.textContaining('Audio stays on this phone'), findsOneWidget);
+
+    primary.emitResult('Medical leave tomorrow');
+    await tester.pump();
+    expect(find.text('Medical leave tomorrow'), findsOneWidget);
+
+    primary.emitDone('Medical leave tomorrow to Pune');
+    await tester.pumpAndSettle();
+    expect(find.text('Medical leave tomorrow to Pune'), findsOneWidget);
+    expect(find.text('Use this draft'), findsOneWidget);
+
+    await tester.tap(find.text('Use this draft'));
+    await tester.pumpAndSettle();
+    expect(outcome.closed, isTrue);
+    expect(outcome.result, 'Medical leave tomorrow to Pune');
+    expect(primary.cancelCalls, greaterThanOrEqualTo(1));
+    expect(primary.releaseCalls, 1);
+  });
+
+  testAndroidWidget('falls back to the OS recognizer when TinyASR cannot start',
+      (tester) async {
+    final primary = FakeSpeechEngine()
+      ..localeToReturn = 'en_IN'
+      ..startErrorCode = 'model_unavailable';
+    final fallback = FakeSpeechEngine()..localeToReturn = 'en_IN';
+    final voice = VoiceInput(primary: primary, fallback: fallback);
+    await openSheet(tester, voice);
+
+    expect(primary.startCalls, 1);
+    expect(primary.releaseCalls, 1);
+    expect(fallback.initializeCalls, 1);
+    expect(fallback.startCalls, 1);
+    expect(find.text('Done'), findsOneWidget);
+
+    fallback.emitResult('Home visit tomorrow');
+    await tester.pump();
+    fallback.emitDone('Home visit tomorrow');
+    await tester.pumpAndSettle();
+    expect(find.text('Use this draft'), findsOneWidget);
+
+    await tester.tap(find.text('Use this draft'));
+    await tester.pumpAndSettle();
+    expect(fallback.cancelCalls, greaterThanOrEqualTo(1));
+    expect(fallback.releaseCalls, 1);
   });
 }

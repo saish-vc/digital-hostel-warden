@@ -1,6 +1,104 @@
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:student_app/services/speech_engine.dart';
+
+/// Controllable stand-in for a [SpeechEngine] (TinyASR or OS fallback).
+class FakeSpeechEngine implements SpeechEngine {
+  bool available = true;
+  Object? initializeError;
+  Object? startError;
+  String? startErrorCode;
+  String? localeToReturn;
+
+  bool listening = false;
+  int initializeCalls = 0;
+  int startCalls = 0;
+  int stopCalls = 0;
+  int cancelCalls = 0;
+  int releaseCalls = 0;
+
+  String? lastPreferredLocale;
+  String? lastLocaleId;
+  String? lastFallbackLanguageCode;
+
+  void Function(String transcript)? _onResult;
+  void Function(String errorCode)? _onError;
+  void Function(bool listening)? _onListeningChanged;
+
+  @override
+  bool get isListening => listening;
+
+  @override
+  Future<bool> initialize() async {
+    initializeCalls++;
+    if (initializeError != null) throw initializeError!;
+    return available;
+  }
+
+  @override
+  Future<String?> chooseLocaleId(String preferredLocaleId) async {
+    lastPreferredLocale = preferredLocaleId;
+    return localeToReturn;
+  }
+
+  @override
+  Future<bool> start({
+    required void Function(String transcript) onResult,
+    required void Function(String errorCode) onError,
+    required void Function(bool listening) onListeningChanged,
+    String? localeId,
+    String? fallbackLanguageCode,
+  }) async {
+    startCalls++;
+    lastLocaleId = localeId;
+    lastFallbackLanguageCode = fallbackLanguageCode;
+    if (startError != null) throw startError!;
+    if (startErrorCode != null) {
+      throw SpeechEngineStartException(startErrorCode!);
+    }
+    _onResult = onResult;
+    _onError = onError;
+    _onListeningChanged = onListeningChanged;
+    listening = true;
+    return true;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+    listening = false;
+  }
+
+  @override
+  Future<void> cancel() async {
+    cancelCalls++;
+    listening = false;
+  }
+
+  @override
+  Future<void> release() async {
+    releaseCalls++;
+  }
+
+  void emitResult(String transcript) => _onResult?.call(transcript);
+
+  void emitError(String code) {
+    listening = false;
+    _onError?.call(code);
+  }
+
+  void emitDone(String transcript) {
+    listening = false;
+    if (transcript.isNotEmpty) _onResult?.call(transcript);
+    _onListeningChanged?.call(false);
+  }
+
+  void emitListening(bool value) {
+    listening = value;
+    _onListeningChanged?.call(value);
+  }
+}
 
 /// Controllable stand-in for the Android OS speech recognizer.
 ///

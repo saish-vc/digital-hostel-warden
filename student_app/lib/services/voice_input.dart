@@ -1,22 +1,36 @@
 import 'package:flutter/foundation.dart';
-import 'package:speech_to_text/speech_recognition_error.dart';
-import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
-/// Thin wrapper around the Android OS speech recognizer (`speech_to_text`).
-///
-/// The phone's system STT produces a transcript; the backend's deterministic
-/// parser turns it into a draft. There is no paid speech/AI service here.
-/// Every failure path (no service, missing permission, no speech, offline,
-/// unsupported language) resolves to a user message; the manual form is
-/// always left usable underneath.
-class VoiceInput {
-  VoiceInput({SpeechToText? speech}) : _speech = speech ?? SpeechToText();
+import 'speech_engine.dart';
+import 'tiny_asr_engine.dart';
 
-  final SpeechToText _speech;
+/// Voice capture for the leave form.
+///
+/// The primary engine is on-device TinyASR (bundled English/Hindi models and
+/// Voice Activity Detection). If TinyASR cannot start, the wrapper falls back
+/// to the Android OS recognizer (`speech_to_text`). The backend's deterministic
+/// parser turns the resulting transcript into a draft; there is no paid
+/// speech/AI service in this path. Every failure resolves to a user message
+/// and the manual form always remains usable.
+class VoiceInput {
+  VoiceInput({
+    SpeechToText? speech,
+    SpeechEngine? primary,
+    SpeechEngine? fallback,
+  }) : this._(
+          primary ?? (speech == null ? TinyAsrEngine() : null),
+          fallback ?? OsSpeechEngine(speech ?? SpeechToText()),
+        );
+
+  VoiceInput._(this._primary, this._fallback) : _engine = _primary ?? _fallback;
+
+  final SpeechEngine? _primary;
+  final SpeechEngine _fallback;
+  SpeechEngine _engine;
 
   bool _initialized = false;
   bool _available = false;
+  bool _primaryDisabled = false;
   String? _backendLocale;
 
   void Function(String transcript)? _onResult;
@@ -34,7 +48,7 @@ class VoiceInput {
 
   String get transcript => _transcript;
 
-  bool get isListening => _initialized && _speech.isListening;
+  bool get isListening => _initialized && _engine.isListening;
 
   static String backendLocaleFor(String? languageTagOrLocaleId) {
     final normalized = (languageTagOrLocaleId ?? '').toLowerCase();
@@ -45,20 +59,38 @@ class VoiceInput {
     if (_initialized) return _available;
     if (!isSupported) return false;
 
+    final primary = _primary;
+    if (primary != null && !_primaryDisabled) {
+      final ready = await _initializeEngine(primary);
+      if (ready) {
+        _engine = primary;
+        _available = true;
+        _initialized = true;
+        return true;
+      }
+      // A missing library/asset will not appear within this VoiceInput's
+      // lifetime; stay on the OS recognizer fallback.
+      _primaryDisabled = true;
+    }
+
+    final ready = await _initializeEngine(_fallback);
+    if (ready) {
+      _engine = _fallback;
+    }
+    // Only cache success: a denied permission or a recognizer that was
+    // temporarily unavailable can be retried from the sheet's "Try again".
+    _available = ready;
+    _initialized = ready;
+    return ready;
+  }
+
+  Future<bool> _initializeEngine(SpeechEngine engine) async {
     try {
-      _available = await _speech.initialize(
-        onError: _handleError,
-        onStatus: _handleStatus,
-      );
-      // Only cache success: a denied permission or a recognizer that was
-      // temporarily unavailable can be retried from the sheet's "Try again".
-      _initialized = _available;
+      return await engine.initialize();
     } catch (_) {
       // MissingPluginException in tests/desktop, or no recognizer installed.
-      _available = false;
-      _initialized = false;
+      return false;
     }
-    return _available;
   }
 
   /// Picks the on-device speech locale matching [preferredLocaleId] (e.g.
@@ -66,24 +98,11 @@ class VoiceInput {
   /// (which lets the OS use its default locale).
   Future<String?> chooseLocaleId(String preferredLocaleId) async {
     try {
-      final locales = await _speech.locales();
-      for (final locale in locales) {
-        if (locale.localeId == preferredLocaleId) return locale.localeId;
-      }
-      final language = preferredLocaleId.split(RegExp('[-_]')).first.toLowerCase();
-      if (language.isEmpty) return null;
-      for (final locale in locales) {
-        final id = locale.localeId.toLowerCase();
-        if (id == language ||
-            id.startsWith('${language}_') ||
-            id.startsWith('$language-')) {
-          return locale.localeId;
-        }
-      }
+      return await _engine.chooseLocaleId(preferredLocaleId);
     } catch (_) {
       // Locale discovery is best effort; the OS default still works.
+      return null;
     }
-    return null;
   }
 
   Future<bool> start({
@@ -94,7 +113,8 @@ class VoiceInput {
     String? fallbackLanguageCode,
   }) async {
     if (!isSupported) {
-      onError('Voice input is available on Android only. Please fill the form manually.');
+      onError(
+          'Voice input is available on Android only. Please fill the form manually.');
       return false;
     }
 
@@ -109,9 +129,9 @@ class VoiceInput {
 
     if (isListening) {
       try {
-        await _speech.cancel();
+        await _engine.cancel();
       } catch (_) {
-        // Ignore: a fresh listen() below will report any real problem.
+        // Ignore: a fresh start below will report any real problem.
       }
     }
 
@@ -121,21 +141,94 @@ class VoiceInput {
     _transcript = '';
     _backendLocale = backendLocaleFor(localeId ?? fallbackLanguageCode ?? 'en');
 
+    final engine = _engine;
     try {
-      await _speech.listen(
+      return await engine.start(
         onResult: _handleResult,
-        listenOptions: SpeechListenOptions(
-          localeId: localeId,
-          partialResults: true,
-          cancelOnError: true,
-          listenMode: ListenMode.dictation,
-          pauseFor: const Duration(seconds: 4),
-          listenFor: const Duration(seconds: 45),
-        ),
+        onError: _handleErrorCode,
+        onListeningChanged: _handleListeningChanged,
+        localeId: localeId,
+        fallbackLanguageCode: fallbackLanguageCode,
       );
-      return true;
+    } on SpeechEngineStartException catch (error) {
+      final code = error.code;
+      if (code == 'cancelled') return false;
+      if (code == 'permission_denied') {
+        _handleErrorCode('error_permission');
+        return false;
+      }
+      if (identical(engine, _primary) && _canFallbackFromStart(code)) {
+        return _startWithFallback(
+          localeId: localeId,
+          fallbackLanguageCode: fallbackLanguageCode,
+        );
+      }
+      _handleErrorCode(_normalizeStartError(code));
+      return false;
     } catch (_) {
+      if (identical(engine, _primary)) {
+        return _startWithFallback(
+          localeId: localeId,
+          fallbackLanguageCode: fallbackLanguageCode,
+        );
+      }
       onError('Could not start voice input. Please fill the form manually.');
+      return false;
+    }
+  }
+
+  Future<bool> _startWithFallback({
+    String? localeId,
+    String? fallbackLanguageCode,
+  }) async {
+    _primaryDisabled = true;
+    _initialized = false;
+    _available = false;
+
+    // Drop any model/session the primary engine may have loaded before it
+    // failed (for example after the microphone failed to start).
+    final primary = _primary;
+    if (primary != null) {
+      try {
+        await primary.release();
+      } catch (_) {
+        // Best effort; the fallback path below decides availability.
+      }
+    }
+
+    final fallback = _fallback;
+    final ready = await _initializeEngine(fallback);
+    if (!ready) {
+      _engine = fallback;
+      _onError?.call(
+        'Speech recognition is not available on this phone. '
+        'Please fill the form manually.',
+      );
+      return false;
+    }
+    _engine = fallback;
+    _initialized = true;
+    _available = true;
+
+    try {
+      return await fallback.start(
+        onResult: _handleResult,
+        onError: _handleErrorCode,
+        onListeningChanged: _handleListeningChanged,
+        localeId: localeId,
+        fallbackLanguageCode: fallbackLanguageCode,
+      );
+    } on SpeechEngineStartException catch (error) {
+      if (error.code == 'cancelled') return false;
+      if (error.code == 'permission_denied') {
+        _handleErrorCode('error_permission');
+        return false;
+      }
+      _handleErrorCode(_normalizeStartError(error.code));
+      return false;
+    } catch (_) {
+      _onError
+          ?.call('Could not start voice input. Please fill the form manually.');
       return false;
     }
   }
@@ -143,7 +236,7 @@ class VoiceInput {
   Future<void> stop() async {
     if (!_initialized || !_available) return;
     try {
-      if (_speech.isListening) await _speech.stop();
+      await _engine.stop();
     } catch (_) {
       // Best effort; the sheet can still be dismissed.
     }
@@ -152,30 +245,62 @@ class VoiceInput {
   Future<void> cancel() async {
     if (!_initialized || !_available) return;
     try {
-      if (_speech.isListening) await _speech.cancel();
+      await _engine.cancel();
     } catch (_) {
       // Best effort; nothing was written anywhere yet.
     }
   }
 
-  void _handleResult(SpeechRecognitionResult result) {
-    final words = result.recognizedWords.trim();
+  /// Releases any engine resources (notably the TinyASR model) between sheets.
+  Future<void> release() async {
+    try {
+      await _engine.release();
+    } catch (_) {
+      // Best effort; closing the sheet must never be blocked.
+    }
+  }
+
+  void _handleResult(String transcript) {
+    final words = transcript.trim();
     if (words.isEmpty) return;
     _transcript = words;
     _onResult?.call(words);
   }
 
-  void _handleError(SpeechRecognitionError error) {
+  void _handleErrorCode(String code) {
     _onListeningChanged?.call(false);
-    _onError?.call(messageForError(error.errorMsg));
+    _onError?.call(messageForError(code));
   }
 
-  void _handleStatus(String status) {
-    if (status == SpeechToText.listeningStatus) {
-      _onListeningChanged?.call(true);
-    } else if (status == SpeechToText.doneStatus ||
-        status == SpeechToText.notListeningStatus) {
-      _onListeningChanged?.call(false);
+  void _handleListeningChanged(bool listening) {
+    _onListeningChanged?.call(listening);
+  }
+
+  static bool _canFallbackFromStart(String code) {
+    switch (code) {
+      case 'model_unavailable':
+      case 'engine_error':
+      case 'audio_error':
+      case 'start_failed':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static String _normalizeStartError(String code) {
+    switch (code) {
+      case 'permission_denied':
+        return 'error_permission';
+      case 'audio_error':
+        return 'error_audio';
+      case 'model_unavailable':
+      case 'engine_error':
+        return 'error_engine';
+      case 'busy':
+        return 'error_busy';
+      default:
+        return code;
     }
   }
 
@@ -201,6 +326,12 @@ class VoiceInput {
         return 'Speech recognition is busy. Close other voice apps and try again.';
       case 'error_too_many_requests':
         return 'Speech recognition is busy right now. Please type the form.';
+      case 'error_audio':
+        return 'Could not use the microphone. Close other voice apps and try again, '
+            'or type the form manually.';
+      case 'error_engine':
+        return 'On-device speech recognition did not work. '
+            'Please fill the form manually or try again.';
       default:
         return 'Voice input did not work. Please fill the form manually.';
     }
